@@ -10,6 +10,8 @@ Absent any chrome://flags (or native) setting to disable this feature, I wrote t
 
 Version 1.4.0 is more selective about which tabs it moves for better compatibility with desktop browsers. Specifically, only http://, https://, file:// and chrome:// tabs are moved. V1.4.1 and v1.4.2 fix bugs.
 
+Version 1.5.0 adds a settings page (click the OneWindow toolbar icon or open it from the Extensions page), a proper extension icon, and an option to keep browser windows from closing when the last tab is closed by maintaining an inactive blank spare tab at the end of the tab strip. Switching to the spare tab replaces it with a new tab page, and opening another tab replaces it automatically. Both features can be toggled independently in Settings.
+
 To install it in a mobile browser:
 
 - Download the OneWindow.crx file from Releases here

@@ -1,5 +1,5 @@
 // OneWindow - force all tabs into one window
-// Jerry Kindall <engyrus@gmail.com> v1.4.2
+// Jerry Kindall <engyrus@gmail.com> v1.5.0
 
 // Created for use with Kiwi Browser on Android, which inherited from Chrome for Android the ability
 // to have multiple windows open. When exactly this happens is unclear to me and I hated having to go close
@@ -14,8 +14,26 @@ function log(msg) {
   // console.log(msg);
 }
 
+const DEFAULT_SETTINGS = {
+    keepTabsInOneWindow: true,
+    useBlankTab: true
+};
+
+async function get_settings() {
+    return await chrome.storage.sync.get(DEFAULT_SETTINGS);
+}
+
+// Clicking the extension toolbar icon opens the same settings UI as the Extensions page
+chrome.action.onClicked.addListener(() => {
+    chrome.runtime.openOptionsPage();
+});
+
 // gather tabs to the main window. if no main window is established, use window ID passed in
 async function gather_tabs(a_window_id, tries, post_func) {
+    const settings = await get_settings();
+    if (!settings.keepTabsInOneWindow) {
+        return;
+    }
     tries = tries || 0;
     log(`gather tabs given window ${a_window_id}`);
     let windows = await chrome.windows.getAll();
@@ -63,6 +81,7 @@ async function gather_tabs(a_window_id, tries, post_func) {
                 log(`... this is the main window`);
             }
         }
+        await remove_spare_tabs(main_window_id);
     }
 }
 
@@ -82,26 +101,202 @@ chrome.tabs.onCreated.addListener(
     (this_tab) => {
         log("tabs.onCreated");
         const this_window_id = this_tab.windowId;
-        setTimeout(() => {
-            gather_tabs(this_window_id, 0, async () => {
-                log(`focusing current tab in main window`);
-                try {
-                    const current_window = await chrome.windows.getLastFocused();
-                    let { main_window_id } = await chrome.storage.session.get("main_window_id");
-                    if (main_window_id !== undefined) {
-                        if (current_window.id !== main_window_id) {
-                            await chrome.windows.update(main_window_id, {focused: true});
+        setTimeout(async () => {
+            const settings = await get_settings();
+            if (settings.keepTabsInOneWindow) {
+                await gather_tabs(this_window_id, 0, async () => {
+                    log(`focusing current tab in main window`);
+                    try {
+                        const current_window = await chrome.windows.getLastFocused();
+                        let { main_window_id } = await chrome.storage.session.get("main_window_id");
+                        if (main_window_id !== undefined) {
+                            if (current_window.id !== main_window_id) {
+                                await chrome.windows.update(main_window_id, {focused: true});
+                            }
+                            const [current_tab] = await chrome.tabs.query({active: true, windowId: main_window_id});
+                            if (current_tab?.id !== this_tab.id) {
+                                await chrome.tabs.update(this_tab.id, {active: true});
+                            }
                         }
-                        const [current_tab] = await chrome.tabs.query({active: true, windowId: main_window_id});
-                        if (current_tab?.id !== this_tab.id) {
-                            await chrome.tabs.update(this_tab.id, {active: true});
-                        }
+                    } catch (e) {
+                        log(`unable to focus tab in main window: ${e}`);
                     }
-                } catch (e) {
-                    log(`unable to focus tab in main window: ${e}`);
-                }
-            });
+                });
+            } else if (settings.useBlankTab) {
+                await remove_spare_tabs(this_window_id);
+            }
         }, 1);
+    }
+);
+
+// If only one tab remains in a normal window, open an inactive blank tab at the end
+// so closing the last tab won't close the window
+const SPARE_TAB_URL = chrome.runtime.getURL("blank.html");
+let creating_spare_tab = false;
+async function ensure_spare_tab(window_id) {
+    if (creating_spare_tab) {
+        return;
+    }
+    creating_spare_tab = true;
+    try {
+        const settings = await get_settings();
+        if (!settings.useBlankTab) {
+            return;
+        }
+        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        const target_windows = settings.keepTabsInOneWindow
+            ? (normal_windows.length === 1 && (window_id === undefined || normal_windows[0].id === window_id)
+                ? normal_windows
+                : [])
+            : normal_windows.filter(w => window_id === undefined || w.id === window_id);
+
+        for (const w of target_windows) {
+            const tabs = await chrome.tabs.query({ windowId: w.id });
+            if (tabs.length === 1) {
+                log(`only one tab remaining in window ${w.id}, creating background blank tab`);
+                await chrome.tabs.create({
+                    windowId: w.id,
+                    url: SPARE_TAB_URL,
+                    index: tabs.length,
+                    active: false
+                });
+            }
+        }
+    } catch (e) {
+        log(`unable to create replacement tab: ${e}`);
+    } finally {
+        creating_spare_tab = false;
+    }
+}
+
+// Remove any blank spare tabs in a window once there are at least 2 real tabs
+// (or all inactive spare tabs when force_all is true, as long as at least 1 other tab exists)
+async function remove_spare_tabs(window_id, force_all = false) {
+    try {
+        const tabs = await chrome.tabs.query({ windowId: window_id });
+        const non_spare_tabs = tabs.filter(
+            t => t.url !== SPARE_TAB_URL && t.pendingUrl !== SPARE_TAB_URL
+        );
+        const min_real_tabs = force_all ? 1 : 2;
+        if (non_spare_tabs.length >= min_real_tabs) {
+            for (const t of tabs) {
+                if ((t.url === SPARE_TAB_URL || t.pendingUrl === SPARE_TAB_URL) &&
+                    !replacing_spare_tabs.has(t.id)) {
+                    log(`removing unneeded spare tab ${t.id} in window ${window_id}`);
+                    await remove_tab_with_retry(t.id);
+                }
+            }
+        }
+    } catch (e) {
+        log(`unable to remove spare tabs: ${e}`);
+    }
+}
+
+// When the user switches to a blank spare tab, replace it with a real new tab.
+// Creating a new tab without a URL lets Chrome load custom New Tab extensions
+// without hitting cross-extension navigation blocks, focuses the omnibox,
+// and avoids leaving blank.html in tab history.
+// Retries if Chrome rejects tab edits while the mouse button is still down on the tab strip.
+const replacing_spare_tabs = new Set();
+
+async function remove_tab_with_retry(tab_id, tries = 0) {
+    try {
+        await chrome.tabs.remove(tab_id);
+    } catch (e) {
+        log(`unable to remove spare tab (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            setTimeout(() => {
+                remove_tab_with_retry(tab_id, tries + 1);
+            }, 100);
+        }
+    }
+}
+
+async function replace_spare_tab(tab_id, tries = 0) {
+    let retrying = false;
+    try {
+        const tab = await chrome.tabs.get(tab_id);
+        if (!tab.active || (tab.url !== SPARE_TAB_URL && tab.pendingUrl !== SPARE_TAB_URL)) {
+            return;
+        }
+        log(`replacing spare tab ${tab.id} with new tab page`);
+        await chrome.tabs.create({
+            windowId: tab.windowId,
+            index: tab.index,
+            active: true
+        });
+        await remove_tab_with_retry(tab.id);
+    } catch (e) {
+        log(`unable to replace spare tab (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            retrying = true;
+            setTimeout(() => {
+                replace_spare_tab(tab_id, tries + 1);
+            }, 100);
+        }
+    } finally {
+        if (!retrying) {
+            replacing_spare_tabs.delete(tab_id);
+        }
+    }
+}
+
+chrome.tabs.onActivated.addListener(
+    (activeInfo) => {
+        log("tabs.onActivated");
+        if (replacing_spare_tabs.has(activeInfo.tabId)) {
+            return;
+        }
+        replacing_spare_tabs.add(activeInfo.tabId);
+        replace_spare_tab(activeInfo.tabId);
+    }
+);
+
+// When a tab is closed, ensure a spare tab exists if only one tab remains
+chrome.tabs.onRemoved.addListener(
+    async (tabId, removeInfo) => {
+        log("tabs.onRemoved");
+        if (removeInfo.isWindowClosing) {
+            return;
+        }
+        await ensure_spare_tab(removeInfo.windowId);
+    }
+);
+
+// Wake service worker on browser startup and ensure a spare tab exists
+chrome.runtime.onStartup.addListener(
+    async () => {
+        log("runtime.onStartup");
+        await ensure_spare_tab();
+    }
+);
+
+// React immediately when the user toggles settings
+chrome.storage.onChanged.addListener(
+    async (changes, areaName) => {
+        if (areaName !== "sync") {
+            return;
+        }
+        if (changes.keepTabsInOneWindow?.newValue === true) {
+            try {
+                const current_window = await chrome.windows.getLastFocused();
+                await gather_tabs(current_window.id);
+            } catch (e) {
+                log(`unable to gather windows after enabling setting: ${e}`);
+            }
+        }
+        if (changes.useBlankTab?.newValue === true) {
+            await ensure_spare_tab();
+        } else if (changes.useBlankTab?.newValue === false) {
+            try {
+                const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+                for (const w of normal_windows) {
+                    await remove_spare_tabs(w.id, true);
+                }
+            } catch (e) {
+                log(`unable to clean up spare tabs after disabling setting: ${e}`);
+            }
+        }
     }
 );
 
@@ -116,4 +311,5 @@ log("loaded OneWindow");
     } catch (e) {
         log(`unable to gather windows at init: ${e}`);
     }
+    await ensure_spare_tab();
 })();
