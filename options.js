@@ -14,7 +14,7 @@ async function getDefaultSettings() {
 }
 
 const manifest = chrome.runtime.getManifest();
-document.getElementById("ext-name").textContent = manifest.name;
+document.title = `${manifest.name} (v${manifest.version})`;
 document.getElementById("ext-version").textContent = `v${manifest.version}`;
 
 const keepTabsCheckbox = document.getElementById("keepTabsInOneWindow");
