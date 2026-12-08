@@ -121,6 +121,14 @@
   .setting-note li + li {
     margin-top: 2px;
   }
+
+  footer {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -153,7 +161,19 @@
         </ul>
       </span>
     </label>
+    <label class="setting">
+      <input type="checkbox" id="allowExemptWindows">
+      <span class="setting-text">
+        <span>Open exempt windows via context menu</span>
+        <ul class="setting-note">
+          <li>Adds right-click options on links, pages, and the OneWindow icon.</li>
+          <li>Exempt windows are not gathered and close normally with their last tab.</li>
+        </ul>
+      </span>
+    </label>
   </main>
+
+  <footer>Copyright &copy; 2026 Jerry Kindall &lt;engyrus@gmail.com&gt;</footer>
 
   <script src="options.js"></script>
 </body>

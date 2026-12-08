@@ -3,7 +3,7 @@
   "name": "OneWindow",
   "author": "engyrus@gmail.com",
   "description": "Forces all tabs to open in a single window.",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -23,7 +23,7 @@
     "page": "options.html",
     "open_in_tab": false
   },
-  "permissions": ["storage", "tabs", "windows"],
+  "permissions": ["storage", "tabs", "windows", "contextMenus"],
   "background": {
     "service_worker": "service-worker.js"
   }
