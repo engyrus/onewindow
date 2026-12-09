@@ -12,7 +12,7 @@ Version 1.4.0 is more selective about which tabs it moves for better compatibili
 
 Version 1.5.0 adds a settings page (click the OneWindow toolbar icon or open it from the Extensions page), a proper extension icon, and an option to keep browser windows from closing when the last tab is closed by maintaining an inactive blank spare tab at the end of the tab strip. Switching to the spare tab replaces it with a new tab page, and opening another tab replaces it automatically.
 
-Version 2.0.0 adds context menu options (on links, pages, and the OneWindow toolbar icon) to open links, move tabs, or open a new window in a separate **exempt** window that OneWindow will not gather and will let close normally with its last tab. All three features can be toggled independently in Settings (exempt windows via context menu defaults to off on Android).
+Version 2.0.0 adds support for **exempt** separate windows that OneWindow will not gather and will let close normally with their last tab—either by dragging a tab out of the main window (or using Chrome's *Move tab to another window*), or via context menu options on links and the OneWindow toolbar icon. All three features can be toggled independently in Settings (exempt windows via context menu defaults to off on Android).
 
 To install it in a mobile browser:
 

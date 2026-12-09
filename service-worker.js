@@ -77,27 +77,6 @@ async function open_in_separate_window(url) {
     }
 }
 
-// Move an existing tab into a new window exempt from OneWindow
-async function move_tab_to_separate_window(tab) {
-    if (!tab || tab.id === undefined) {
-        return;
-    }
-    const source_window_id = tab.windowId;
-    try {
-        const win = await chrome.windows.create({ url: "about:blank", type: "normal", focused: true });
-        await add_exempt_window_id(win.id);
-        const blank_tab_id = win.tabs?.[0]?.id;
-        await chrome.tabs.move(tab.id, { windowId: win.id, index: -1 });
-        await chrome.tabs.update(tab.id, { active: true });
-        if (blank_tab_id !== undefined) {
-            await remove_tab_with_retry(blank_tab_id);
-        }
-        await ensure_spare_tab(source_window_id);
-    } catch (e) {
-        log(`unable to move tab to separate window: ${e}`);
-    }
-}
-
 async function sync_context_menus() {
     if (!chrome.contextMenus) {
         return;
@@ -113,18 +92,8 @@ async function sync_context_menus() {
             contexts: ["link"]
         });
         chrome.contextMenus.create({
-            id: "move-tab-separate-window",
-            title: "Move tab to separate window",
-            contexts: ["page"]
-        });
-        chrome.contextMenus.create({
             id: "open-new-separate-window",
             title: "Open new separate window",
-            contexts: ["action"]
-        });
-        chrome.contextMenus.create({
-            id: "action-move-tab-separate-window",
-            title: "Move current tab to separate window",
             contexts: ["action"]
         });
     });
@@ -135,7 +104,7 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 if (chrome.contextMenus) {
-    chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    chrome.contextMenus.onClicked.addListener(async (info) => {
         const settings = await get_settings();
         if (!settings.allowExemptWindows) {
             return;
@@ -145,10 +114,6 @@ if (chrome.contextMenus) {
                 if (info.linkUrl) {
                     await open_in_separate_window(info.linkUrl);
                 }
-                break;
-            case "move-tab-separate-window":
-            case "action-move-tab-separate-window":
-                await move_tab_to_separate_window(tab);
                 break;
             case "open-new-separate-window":
                 await open_in_separate_window();
@@ -277,11 +242,12 @@ chrome.tabs.onCreated.addListener(
 // so closing the last tab won't close the window
 const SPARE_TAB_URL = chrome.runtime.getURL("blank.html");
 let creating_spare_tab = false;
-async function ensure_spare_tab(window_id) {
-    if (creating_spare_tab) {
+async function ensure_spare_tab(window_id, tries = 0) {
+    if (tries === 0 && creating_spare_tab) {
         return;
     }
     creating_spare_tab = true;
+    let retrying = false;
     try {
         const settings = await get_settings();
         if (!settings.useBlankTab) {
@@ -310,9 +276,17 @@ async function ensure_spare_tab(window_id) {
             }
         }
     } catch (e) {
-        log(`unable to create replacement tab: ${e}`);
+        log(`unable to create replacement tab (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            retrying = true;
+            setTimeout(() => {
+                ensure_spare_tab(window_id, tries + 1);
+            }, 100);
+        }
     } finally {
-        creating_spare_tab = false;
+        if (!retrying) {
+            creating_spare_tab = false;
+        }
     }
 }
 
@@ -396,6 +370,35 @@ chrome.tabs.onActivated.addListener(
         }
         replacing_spare_tabs.add(activeInfo.tabId);
         replace_spare_tab(activeInfo.tabId);
+    }
+);
+
+// When a tab is dragged out of a window (or moved via Chrome's "Move tab to another window"),
+// automatically exempt the destination window if it isn't the main window, and update spare tabs
+chrome.tabs.onAttached.addListener(
+    async (tabId, attachInfo) => {
+        log(`tabs.onAttached to window ${attachInfo.newWindowId}`);
+        try {
+            const settings = await get_settings();
+            const { main_window_id } = await chrome.storage.session.get("main_window_id");
+            if (settings.keepTabsInOneWindow &&
+                main_window_id !== undefined &&
+                attachInfo.newWindowId !== main_window_id) {
+                const win = await chrome.windows.get(attachInfo.newWindowId);
+                if (win.type === "normal") {
+                    await add_exempt_window_id(attachInfo.newWindowId);
+                }
+            }
+            if (settings.useBlankTab) {
+                const exempt_window_ids = await get_exempt_window_ids();
+                if (!exempt_window_ids.includes(attachInfo.newWindowId)) {
+                    await remove_spare_tabs(attachInfo.newWindowId);
+                }
+                await ensure_spare_tab();
+            }
+        } catch (e) {
+            log(`unable to handle tabs.onAttached: ${e}`);
+        }
     }
 );
 
