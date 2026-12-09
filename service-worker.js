@@ -77,12 +77,44 @@ async function open_in_separate_window(url) {
     }
 }
 
+// Clear all exempt windows and gather all normal windows back into the main window
+async function merge_all_windows() {
+    try {
+        await chrome.storage.session.remove("exempt_window_ids");
+        let { main_window_id } = await chrome.storage.session.get("main_window_id");
+        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        if (main_window_id === undefined || !normal_windows.some(w => w.id === main_window_id)) {
+            let fallback_id;
+            try {
+                const focused = await chrome.windows.getLastFocused();
+                if (focused && focused.type === "normal") {
+                    fallback_id = focused.id;
+                }
+            } catch {
+                // ignore
+            }
+            main_window_id = fallback_id ?? normal_windows[0]?.id;
+        }
+        if (main_window_id !== undefined) {
+            await gather_tabs(main_window_id, 0, undefined, true);
+            await chrome.windows.update(main_window_id, { focused: true });
+        }
+    } catch (e) {
+        log(`unable to merge all windows: ${e}`);
+    }
+}
+
 async function sync_context_menus() {
     if (!chrome.contextMenus) {
         return;
     }
     const settings = await get_settings();
     chrome.contextMenus.removeAll(() => {
+        chrome.contextMenus.create({
+            id: "merge-all-windows",
+            title: "Merge all windows",
+            contexts: ["action"]
+        });
         if (!settings.allowExemptWindows) {
             return;
         }
@@ -105,6 +137,10 @@ chrome.runtime.onInstalled.addListener(() => {
 
 if (chrome.contextMenus) {
     chrome.contextMenus.onClicked.addListener(async (info) => {
+        if (info.menuItemId === "merge-all-windows") {
+            await merge_all_windows();
+            return;
+        }
         const settings = await get_settings();
         if (!settings.allowExemptWindows) {
             return;
@@ -122,15 +158,29 @@ if (chrome.contextMenus) {
     });
 }
 
+if (chrome.commands) {
+    chrome.commands.onCommand.addListener(async (command) => {
+        log(`commands.onCommand: ${command}`);
+        switch (command) {
+            case "open-separate-window":
+                await open_in_separate_window();
+                break;
+            case "merge-all-windows":
+                await merge_all_windows();
+                break;
+        }
+    });
+}
+
 // Clicking the extension toolbar icon opens the same settings UI as the Extensions page
 chrome.action.onClicked.addListener(() => {
     chrome.runtime.openOptionsPage();
 });
 
 // gather tabs to the main window. if no main window is established, use window ID passed in
-async function gather_tabs(a_window_id, tries, post_func) {
+async function gather_tabs(a_window_id, tries, post_func, force = false) {
     const settings = await get_settings();
-    if (!settings.keepTabsInOneWindow) {
+    if (!force && !settings.keepTabsInOneWindow) {
         return;
     }
     tries = tries || 0;
@@ -172,7 +222,7 @@ async function gather_tabs(a_window_id, tries, post_func) {
                         log(`unable to gather tabs, will try again in 100ms; try ${tries}`);
                         if (tries < 5) {
                             setTimeout(() => {
-                                gather_tabs(main_window_id, tries + 1, post_func);
+                                gather_tabs(main_window_id, tries + 1, post_func, force);
                             }, 100);
                         }
                         return;

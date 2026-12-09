@@ -24,6 +24,14 @@
     "open_in_tab": false
   },
   "permissions": ["storage", "tabs", "windows", "contextMenus"],
+  "commands": {
+    "open-separate-window": {
+      "description": "Open new separate window"
+    },
+    "merge-all-windows": {
+      "description": "Merge all windows"
+    }
+  },
   "background": {
     "service_worker": "service-worker.js"
   }
