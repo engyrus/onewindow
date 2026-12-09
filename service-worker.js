@@ -25,9 +25,12 @@ async function get_default_settings() {
     return {
         keepTabsInOneWindow: true,
         useBlankTab: true,
-        allowExemptWindows: !is_mobile
+        allowExemptWindows: !is_mobile,
+        useExemptIndicatorTab: true
     };
 }
+
+const EXEMPT_TAB_URL = chrome.runtime.getURL("exempt.html");
 
 async function get_settings() {
     return await chrome.storage.sync.get(await get_default_settings());
@@ -54,6 +57,121 @@ async function remove_exempt_window_id(window_id) {
     }
 }
 
+async function get_dismissed_indicator_window_ids() {
+    const { dismissed_indicator_window_ids = [] } = await chrome.storage.session.get("dismissed_indicator_window_ids");
+    return dismissed_indicator_window_ids;
+}
+
+async function add_dismissed_indicator_window_id(window_id) {
+    const ids = await get_dismissed_indicator_window_ids();
+    if (!ids.includes(window_id)) {
+        ids.push(window_id);
+        await chrome.storage.session.set({ dismissed_indicator_window_ids: ids });
+    }
+}
+
+async function remove_dismissed_indicator_window_id(window_id) {
+    const ids = await get_dismissed_indicator_window_ids();
+    const updated = ids.filter(id => id !== window_id);
+    if (updated.length !== ids.length) {
+        await chrome.storage.session.set({ dismissed_indicator_window_ids: updated });
+    }
+}
+
+function is_exempt_indicator_tab(tab) {
+    return tab.url === EXEMPT_TAB_URL || tab.pendingUrl === EXEMPT_TAB_URL;
+}
+
+const creating_indicator_windows = new Set();
+
+async function ensure_exempt_indicator_tab(window_id, tries = 0) {
+    if (tries === 0 && creating_indicator_windows.has(window_id)) {
+        return;
+    }
+    creating_indicator_windows.add(window_id);
+    let retrying = false;
+    try {
+        const settings = await get_settings();
+        if (!settings.useExemptIndicatorTab) {
+            return;
+        }
+        const exempt_window_ids = await get_exempt_window_ids();
+        const dismissed_ids = await get_dismissed_indicator_window_ids();
+        if (!exempt_window_ids.includes(window_id) || dismissed_ids.includes(window_id)) {
+            return;
+        }
+        const tabs = await chrome.tabs.query({ windowId: window_id });
+        if (tabs.length === 0 || tabs.some(is_exempt_indicator_tab)) {
+            return;
+        }
+        log(`creating pinned exempt indicator tab in window ${window_id}`);
+        await chrome.tabs.create({
+            windowId: window_id,
+            url: EXEMPT_TAB_URL,
+            index: 0,
+            pinned: true,
+            active: false
+        });
+    } catch (e) {
+        log(`unable to create exempt indicator tab (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            retrying = true;
+            setTimeout(() => {
+                ensure_exempt_indicator_tab(window_id, tries + 1);
+            }, 100);
+        }
+    } finally {
+        if (!retrying) {
+            creating_indicator_windows.delete(window_id);
+        }
+    }
+}
+
+async function remove_exempt_indicator_tabs(window_id, close_if_only_tab = false) {
+    try {
+        const query = window_id !== undefined ? { windowId: window_id } : {};
+        const tabs = await chrome.tabs.query(query);
+        const by_window = new Map();
+        for (const t of tabs) {
+            if (!by_window.has(t.windowId)) {
+                by_window.set(t.windowId, []);
+            }
+            by_window.get(t.windowId).push(t);
+        }
+        for (const [, win_tabs] of by_window) {
+            const indicator_tabs = win_tabs.filter(is_exempt_indicator_tab);
+            if (indicator_tabs.length === 0) {
+                continue;
+            }
+            if (!close_if_only_tab && indicator_tabs.length >= win_tabs.length) {
+                continue;
+            }
+            for (const t of indicator_tabs) {
+                await remove_tab_with_retry(t.id);
+            }
+        }
+    } catch (e) {
+        log(`unable to remove exempt indicator tabs: ${e}`);
+    }
+}
+
+async function close_if_only_indicator_tab(window_id, tries = 0) {
+    try {
+        const tabs = await chrome.tabs.query({ windowId: window_id });
+        if (tabs.length === 1 && is_exempt_indicator_tab(tabs[0])) {
+            log(`only exempt indicator tab remains in window ${window_id}, closing window`);
+            await chrome.windows.remove(window_id);
+        }
+    } catch (e) {
+        log(`unable to close empty exempt window (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            setTimeout(() => {
+                close_if_only_indicator_tab(window_id, tries + 1);
+            }, 100);
+        }
+    }
+}
+
 // Open a URL (or a fresh New Tab page if url is omitted) in a new window exempt from OneWindow
 async function open_in_separate_window(url) {
     try {
@@ -72,15 +190,64 @@ async function open_in_separate_window(url) {
                 await remove_tab_with_retry(blank_tab_id);
             }
         }
+        await ensure_exempt_indicator_tab(win.id);
     } catch (e) {
         log(`unable to open separate window: ${e}`);
+    }
+}
+
+// Merge a single exempt window back into the main window (or promote it if no other normal window exists)
+async function merge_single_window(window_id) {
+    try {
+        await remove_exempt_window_id(window_id);
+        await remove_dismissed_indicator_window_id(window_id);
+        const exempt_window_ids = await get_exempt_window_ids();
+        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        let { main_window_id } = await chrome.storage.session.get("main_window_id");
+        if (main_window_id === undefined ||
+            main_window_id === window_id ||
+            !normal_windows.some(w => w.id === main_window_id)) {
+            const other_non_exempt = normal_windows.find(
+                w => w.id !== window_id && !exempt_window_ids.includes(w.id)
+            );
+            const other_normal = normal_windows.find(w => w.id !== window_id);
+            main_window_id = (other_non_exempt || other_normal)?.id;
+        }
+
+        if (main_window_id === undefined) {
+            // No other normal window exists; promote this window to main
+            await chrome.storage.session.set({ main_window_id: window_id });
+            await remove_exempt_indicator_tabs(window_id, false);
+            await ensure_spare_tab(window_id);
+            return;
+        }
+
+        const tabs = await chrome.tabs.query({ windowId: window_id });
+        const real_tabs = tabs.filter(t => t.id !== undefined && !is_exempt_indicator_tab(t));
+        const real_tab_ids = real_tabs.map(t => t.id);
+        const pinned_tab_ids = real_tabs.filter(t => t.pinned).map(t => t.id);
+        if (real_tab_ids.length > 0) {
+            await chrome.tabs.move(real_tab_ids, { index: -1, windowId: main_window_id });
+            for (const id of pinned_tab_ids) {
+                try {
+                    await chrome.tabs.update(id, { pinned: true });
+                } catch (e) {
+                    log(`unable to restore pinned state for tab ${id}: ${e}`);
+                }
+            }
+        }
+        await remove_exempt_indicator_tabs(window_id, true);
+        await remove_spare_tabs(main_window_id);
+        await chrome.windows.update(main_window_id, { focused: true });
+    } catch (e) {
+        log(`unable to merge window ${window_id}: ${e}`);
     }
 }
 
 // Clear all exempt windows and gather all normal windows back into the main window
 async function merge_all_windows() {
     try {
-        await chrome.storage.session.remove("exempt_window_ids");
+        await chrome.storage.session.remove(["exempt_window_ids", "dismissed_indicator_window_ids"]);
         let { main_window_id } = await chrome.storage.session.get("main_window_id");
         const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
         if (main_window_id === undefined || !normal_windows.some(w => w.id === main_window_id)) {
@@ -97,6 +264,7 @@ async function merge_all_windows() {
         }
         if (main_window_id !== undefined) {
             await gather_tabs(main_window_id, 0, undefined, true);
+            await remove_exempt_indicator_tabs(undefined, true);
             await chrome.windows.update(main_window_id, { focused: true });
         }
     } catch (e) {
@@ -172,6 +340,43 @@ if (chrome.commands) {
     });
 }
 
+// Handle button actions sent from exempt.html indicator tabs
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    (async () => {
+        try {
+            const window_id = sender.tab?.windowId;
+            const tab_id = sender.tab?.id;
+            switch (message?.action) {
+                case "merge-this-window":
+                    if (window_id !== undefined) {
+                        await merge_single_window(window_id);
+                    }
+                    break;
+                case "merge-all-windows":
+                    await merge_all_windows();
+                    break;
+                case "close-indicator-tab":
+                    if (window_id !== undefined) {
+                        await add_dismissed_indicator_window_id(window_id);
+                    }
+                    if (tab_id !== undefined) {
+                        await remove_tab_with_retry(tab_id);
+                    }
+                    break;
+                case "disable-indicator-tabs":
+                    await chrome.storage.sync.set({ useExemptIndicatorTab: false });
+                    await remove_exempt_indicator_tabs(undefined, false);
+                    break;
+            }
+            sendResponse({ ok: true });
+        } catch (e) {
+            log(`unable to handle message ${message?.action}: ${e}`);
+            sendResponse({ ok: false });
+        }
+    })();
+    return true;
+});
+
 // Clicking the extension toolbar icon opens the same settings UI as the Extensions page
 chrome.action.onClicked.addListener(() => {
     chrome.runtime.openOptionsPage();
@@ -212,8 +417,10 @@ async function gather_tabs(a_window_id, tries, post_func, force = false) {
         for (let w of windows) {
             log(`looking at window ${w.id}`);
             if (w.id !== main_window_id && w.type === "normal" && !exempt_window_ids.includes(w.id)) {
-                let w_tabs = (await chrome.tabs.query({windowId: w.id})).filter(
-                    t => t.id !== undefined && protocols.test(t.pendingUrl || t.url)).map(t => t.id);
+                let matching_tabs = (await chrome.tabs.query({windowId: w.id})).filter(
+                    t => t.id !== undefined && protocols.test(t.pendingUrl || t.url));
+                let w_tabs = matching_tabs.map(t => t.id);
+                let pinned_tab_ids = matching_tabs.filter(t => t.pinned).map(t => t.id);
                 if (w_tabs.length > 0) {
                     log(`moving tabs ${w_tabs} to window ${main_window_id}`);
                     try {
@@ -226,6 +433,13 @@ async function gather_tabs(a_window_id, tries, post_func, force = false) {
                             }, 100);
                         }
                         return;
+                    }
+                    for (const id of pinned_tab_ids) {
+                        try {
+                            await chrome.tabs.update(id, { pinned: true });
+                        } catch (e) {
+                            log(`unable to restore pinned state for tab ${id}: ${e}`);
+                        }
                     }
                     if (post_func) {
                         await post_func();
@@ -244,6 +458,7 @@ chrome.windows.onRemoved.addListener(
     async (this_window_id) => {
         log("windows.onRemoved");
         await remove_exempt_window_id(this_window_id);
+        await remove_dismissed_indicator_window_id(this_window_id);
         const { main_window_id } = await chrome.storage.session.get("main_window_id");
         if (this_window_id === main_window_id) {
             await chrome.storage.session.remove("main_window_id");
@@ -423,12 +638,31 @@ chrome.tabs.onActivated.addListener(
     }
 );
 
+// When a tab is dragged out of an exempt window, close the exempt window if only its indicator tab remains
+chrome.tabs.onDetached.addListener(
+    async (tabId, detachInfo) => {
+        log(`tabs.onDetached from window ${detachInfo.oldWindowId}`);
+        try {
+            const exempt_window_ids = await get_exempt_window_ids();
+            if (exempt_window_ids.includes(detachInfo.oldWindowId)) {
+                await close_if_only_indicator_tab(detachInfo.oldWindowId);
+            }
+        } catch (e) {
+            log(`unable to handle tabs.onDetached: ${e}`);
+        }
+    }
+);
+
 // When a tab is dragged out of a window (or moved via Chrome's "Move tab to another window"),
-// automatically exempt the destination window if it isn't the main window, and update spare tabs
+// automatically exempt the destination window if it isn't the main window, and update spare/indicator tabs
 chrome.tabs.onAttached.addListener(
     async (tabId, attachInfo) => {
         log(`tabs.onAttached to window ${attachInfo.newWindowId}`);
         try {
+            const attached_tab = await chrome.tabs.get(tabId);
+            if (is_exempt_indicator_tab(attached_tab)) {
+                return;
+            }
             const settings = await get_settings();
             const { main_window_id } = await chrome.storage.session.get("main_window_id");
             if (settings.keepTabsInOneWindow &&
@@ -437,6 +671,7 @@ chrome.tabs.onAttached.addListener(
                 const win = await chrome.windows.get(attachInfo.newWindowId);
                 if (win.type === "normal") {
                     await add_exempt_window_id(attachInfo.newWindowId);
+                    await ensure_exempt_indicator_tab(attachInfo.newWindowId);
                 }
             }
             if (settings.useBlankTab) {
@@ -452,12 +687,28 @@ chrome.tabs.onAttached.addListener(
     }
 );
 
-// When a tab is closed, ensure a spare tab exists if only one tab remains
+// When a tab is closed:
+// - in an exempt window: close the window if only the indicator tab remains, or restore the indicator tab if it was closed manually
+// - otherwise: ensure a spare tab exists if only one tab remains
 chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
         log("tabs.onRemoved");
         if (removeInfo.isWindowClosing) {
             return;
+        }
+        try {
+            const exempt_window_ids = await get_exempt_window_ids();
+            if (exempt_window_ids.includes(removeInfo.windowId)) {
+                const tabs = await chrome.tabs.query({ windowId: removeInfo.windowId });
+                if (tabs.length === 1 && is_exempt_indicator_tab(tabs[0])) {
+                    await close_if_only_indicator_tab(removeInfo.windowId);
+                } else if (tabs.length > 0 && !tabs.some(is_exempt_indicator_tab)) {
+                    await ensure_exempt_indicator_tab(removeInfo.windowId);
+                }
+                return;
+            }
+        } catch (e) {
+            log(`unable to handle tabs.onRemoved for exempt window: ${e}`);
         }
         await ensure_spare_tab(removeInfo.windowId);
     }
@@ -500,6 +751,19 @@ chrome.storage.onChanged.addListener(
             } catch (e) {
                 log(`unable to clean up spare tabs after disabling setting: ${e}`);
             }
+        }
+        if (changes.useExemptIndicatorTab?.newValue === true) {
+            try {
+                await chrome.storage.session.remove("dismissed_indicator_window_ids");
+                const exempt_window_ids = await get_exempt_window_ids();
+                for (const wid of exempt_window_ids) {
+                    await ensure_exempt_indicator_tab(wid);
+                }
+            } catch (e) {
+                log(`unable to add indicator tabs after enabling setting: ${e}`);
+            }
+        } else if (changes.useExemptIndicatorTab?.newValue === false) {
+            await remove_exempt_indicator_tabs(undefined, false);
         }
     }
 );

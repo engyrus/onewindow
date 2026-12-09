@@ -9,7 +9,8 @@ async function getDefaultSettings() {
     return {
         keepTabsInOneWindow: true,
         useBlankTab: true,
-        allowExemptWindows: !isMobile
+        allowExemptWindows: !isMobile,
+        useExemptIndicatorTab: true
     };
 }
 
@@ -20,12 +21,14 @@ document.getElementById("ext-version").textContent = `v${manifest.version}`;
 const keepTabsCheckbox = document.getElementById("keepTabsInOneWindow");
 const useBlankTabCheckbox = document.getElementById("useBlankTab");
 const allowExemptWindowsCheckbox = document.getElementById("allowExemptWindows");
+const useExemptIndicatorTabCheckbox = document.getElementById("useExemptIndicatorTab");
 
 async function loadSettings() {
     const settings = await chrome.storage.sync.get(await getDefaultSettings());
     keepTabsCheckbox.checked = Boolean(settings.keepTabsInOneWindow);
     useBlankTabCheckbox.checked = Boolean(settings.useBlankTab);
     allowExemptWindowsCheckbox.checked = Boolean(settings.allowExemptWindows);
+    useExemptIndicatorTabCheckbox.checked = Boolean(settings.useExemptIndicatorTab);
 }
 
 keepTabsCheckbox.addEventListener("change", () => {
@@ -40,6 +43,10 @@ allowExemptWindowsCheckbox.addEventListener("change", () => {
     chrome.storage.sync.set({ allowExemptWindows: allowExemptWindowsCheckbox.checked });
 });
 
+useExemptIndicatorTabCheckbox.addEventListener("change", () => {
+    chrome.storage.sync.set({ useExemptIndicatorTab: useExemptIndicatorTabCheckbox.checked });
+});
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "sync") {
         return;
@@ -52,6 +59,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     }
     if (changes.allowExemptWindows) {
         allowExemptWindowsCheckbox.checked = Boolean(changes.allowExemptWindows.newValue);
+    }
+    if (changes.useExemptIndicatorTab) {
+        useExemptIndicatorTabCheckbox.checked = Boolean(changes.useExemptIndicatorTab.newValue);
     }
 });
 

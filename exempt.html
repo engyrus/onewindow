@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exempt Window</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='4' width='28' height='24' rx='5' fill='%23ffffff' stroke='%231d4ed8' stroke-width='3'/%3E%3Crect x='2' y='4' width='28' height='8' rx='4' fill='%231d4ed8'/%3E%3Ccircle cx='7.5' cy='8' r='1.5' fill='%23ffffff'/%3E%3Ccircle cx='12' cy='8' r='1.5' fill='%23ffffff'/%3E%3Cpath d='M13 21l7-7m0 0h-5m5 0v5' fill='none' stroke='%231d4ed8' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f9fafb;
+    --card-bg: #ffffff;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --btn-bg: #f3f4f6;
+    --btn-hover: #e5e7eb;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #18191c;
+      --card-bg: #202124;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --border: #3c4043;
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --btn-bg: #2d2f33;
+      --btn-hover: #3c4043;
+    }
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  .card {
+    width: 100%;
+    max-width: 440px;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
+  .header img {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .description {
+    margin: 0 0 20px 0;
+    color: var(--muted);
+  }
+
+  .actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  button {
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: center;
+  }
+
+  button:hover {
+    background: var(--btn-hover);
+  }
+
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    button.primary {
+      color: #111827;
+    }
+  }
+
+  button.primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--border);
+    margin: 6px 0;
+  }
+
+  .hint {
+    margin: 16px 0 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  .hint a {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .hint a:hover {
+    text-decoration: underline;
+  }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <img src="icons/icon48.png" alt="OneWindow icon">
+      <h1>Exempt Window</h1>
+    </div>
+    <p class="description">
+      This window is exempt from OneWindow. Its tabs won't be gathered into the main window, and it will close normally when its last tab is closed.
+    </p>
+    <div class="actions">
+      <button type="button" id="merge-this-window" class="primary">Merge this window</button>
+      <button type="button" id="merge-all-windows">Merge all windows</button>
+      <div class="divider"></div>
+      <button type="button" id="close-this-tab">Close this tab</button>
+      <button type="button" id="never-show-tab">Never show this tab</button>
+    </div>
+    <p class="hint">
+      You can change this anytime in <a href="#" id="open-settings">OneWindow's settings</a>.
+    </p>
+  </main>
+
+  <script src="exempt.js"></script>
+</body>
+</html>
