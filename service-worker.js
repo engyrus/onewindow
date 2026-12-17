@@ -811,50 +811,104 @@ chrome.tabs.onRemoved.addListener(
     }
 );
 
-// Wake service worker on fresh browser startup: clear stale window IDs from the previous session
-chrome.runtime.onStartup.addListener(
-    async () => {
-        log("runtime.onStartup");
-        try {
-            await chrome.storage.local.remove([
-                "main_window_id",
-                "exempt_window_ids",
-                "dismissed_indicator_window_ids"
-            ]);
-            await sync_context_menus();
-            const current_window = await chrome.windows.getLastFocused();
-            await gather_tabs(current_window.id);
-            await ensure_main_indicator_tab();
-        } catch (e) {
-            log(`unable to initialize on startup: ${e}`);
-        }
-    }
-);
-
-log("loaded OneWindow");
-
-// On extension load/reload, prune any closed window IDs, gather non-exempt windows,
-// and restore pinned indicator tabs for the main window and any surviving exempt windows
-(async () => {
-    log("gather windows at init");
+// Reconcile stored window IDs with currently open windows and any restored indicator tabs.
+// - On fresh browser launch (onStartup): discards previous session's window IDs and rebuilds
+//   main_window_id and exempt_window_ids from any restored main.html / exempt.html pinned tabs.
+// - On extension reload/wake: preserves surviving IDs from chrome.storage.local and also
+//   recognizes any windows carrying restored exempt.html / main.html pinned tabs.
+async function reconcile_windows(is_fresh_startup = false) {
     try {
-        const open_normal_ids = new Set(
-            (await chrome.windows.getAll()).filter(w => w.type === "normal").map(w => w.id)
-        );
-        const exempt_window_ids = (await get_exempt_window_ids()).filter(id => open_normal_ids.has(id));
-        const dismissed_ids = (await get_dismissed_indicator_window_ids()).filter(id => open_normal_ids.has(id));
-        await chrome.storage.local.set({
+        const normal_windows = (await chrome.windows.getAll({ populate: true }))
+            .filter(w => w.type === "normal");
+        const open_normal_ids = new Set(normal_windows.map(w => w.id));
+
+        const stored_exempt = is_fresh_startup
+            ? []
+            : (await get_exempt_window_ids()).filter(id => open_normal_ids.has(id));
+        const dismissed_ids = is_fresh_startup
+            ? []
+            : (await get_dismissed_indicator_window_ids()).filter(id => open_normal_ids.has(id));
+
+        // Detect any restored exempt windows via their pinned exempt.html indicator tab
+        const exempt_window_ids = [...stored_exempt];
+        let detected_main_id;
+        for (const w of normal_windows) {
+            const tabs = w.tabs || [];
+            if (tabs.some(is_exempt_indicator_tab)) {
+                if (!exempt_window_ids.includes(w.id)) {
+                    exempt_window_ids.push(w.id);
+                }
+            } else if (detected_main_id === undefined && tabs.some(is_main_indicator_tab)) {
+                detected_main_id = w.id;
+            }
+        }
+
+        let main_window_id;
+        if (!is_fresh_startup) {
+            const stored = await chrome.storage.local.get("main_window_id");
+            if (stored.main_window_id !== undefined &&
+                open_normal_ids.has(stored.main_window_id) &&
+                !exempt_window_ids.includes(stored.main_window_id)) {
+                main_window_id = stored.main_window_id;
+            }
+        }
+        if (main_window_id === undefined && detected_main_id !== undefined) {
+            main_window_id = detected_main_id;
+        }
+
+        const updates = {
             exempt_window_ids,
             dismissed_indicator_window_ids: dismissed_ids
-        });
+        };
+        if (main_window_id !== undefined) {
+            updates.main_window_id = main_window_id;
+        } else {
+            await chrome.storage.local.remove("main_window_id");
+        }
+        await chrome.storage.local.set(updates);
 
-        const current_window = await chrome.windows.getLastFocused();
-        await gather_tabs(current_window.id);
+        let fallback_window_id = main_window_id;
+        if (fallback_window_id === undefined) {
+            try {
+                const current_window = await chrome.windows.getLastFocused();
+                if (current_window &&
+                    current_window.type === "normal" &&
+                    !exempt_window_ids.includes(current_window.id)) {
+                    fallback_window_id = current_window.id;
+                }
+            } catch {
+                // ignore
+            }
+            if (fallback_window_id === undefined) {
+                fallback_window_id = normal_windows.find(w => !exempt_window_ids.includes(w.id))?.id;
+            }
+        }
+
+        if (fallback_window_id !== undefined) {
+            await gather_tabs(fallback_window_id);
+        }
         await ensure_main_indicator_tab();
         for (const wid of exempt_window_ids) {
             await ensure_exempt_indicator_tab(wid);
         }
     } catch (e) {
-        log(`unable to gather windows at init: ${e}`);
+        log(`unable to reconcile windows: ${e}`);
     }
+}
+
+// Wake service worker on fresh browser startup
+chrome.runtime.onStartup.addListener(
+    async () => {
+        log("runtime.onStartup");
+        await sync_context_menus();
+        await reconcile_windows(true);
+    }
+);
+
+log("loaded OneWindow");
+
+// On extension load/reload, reconcile surviving/restored windows and indicator tabs
+(async () => {
+    log("gather windows at init");
+    await reconcile_windows(false);
 })();
