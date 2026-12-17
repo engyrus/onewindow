@@ -6,10 +6,25 @@ async function sendAction(action) {
     }
 }
 
+const mergeAllBtn = document.getElementById("merge-all-windows");
+
+async function updateMergeButtonState() {
+    try {
+        const normalWindows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        mergeAllBtn.disabled = normalWindows.length <= 1;
+    } catch {
+        // ignore
+    }
+}
+
 document.getElementById("open-new-window").addEventListener("click", () => {
     sendAction("open-separate-window");
 });
 
-document.getElementById("merge-all-windows").addEventListener("click", () => {
+mergeAllBtn.addEventListener("click", () => {
     sendAction("merge-all-windows");
 });
+
+chrome.windows.onCreated.addListener(updateMergeButtonState);
+chrome.windows.onRemoved.addListener(updateMergeButtonState);
+updateMergeButtonState();

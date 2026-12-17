@@ -139,8 +139,13 @@
     text-align: center;
   }
 
-  .action-btn:hover {
+  .action-btn:hover:not(:disabled) {
     background: var(--btn-hover);
+  }
+
+  .action-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .action-btn.primary {

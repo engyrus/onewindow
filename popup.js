@@ -55,6 +55,8 @@ async function renderWindows() {
         }
     }
 
+    document.getElementById("merge-all-windows").disabled = ordered.length <= 1;
+
     for (const { win, isMain } of ordered) {
         const tabs = win.tabs || [];
         const realTabs = tabs.filter(t => !isIndicatorTab(t));

@@ -103,8 +103,13 @@
     text-align: center;
   }
 
-  button:hover {
+  button:hover:not(:disabled) {
     background: var(--btn-hover);
+  }
+
+  button:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   button.primary {
