@@ -62,7 +62,7 @@ async function renderWindows() {
         const realTabs = tabs.filter(t => !isIndicatorTab(t));
         const activeTab = tabs.find(t => t.active && !isIndicatorTab(t)) || realTabs[0] || tabs[0];
         const othersCount = Math.max(0, realTabs.length - 1);
-        const roleLabel = isMain ? "Main Window" : "Exempt Window";
+        const roleLabel = isMain ? "Main Window" : "Satellite Window";
         const tabTitle = activeTab?.title || roleLabel;
 
         const btn = document.createElement("button");

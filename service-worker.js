@@ -375,12 +375,12 @@ async function sync_context_menus() {
         });
         chrome.contextMenus.create({
             id: "open-link-separate-window",
-            title: "Open link in separate window",
+            title: "Open link in satellite window",
             contexts: ["link"]
         });
         chrome.contextMenus.create({
             id: "open-new-separate-window",
-            title: "Open new separate window",
+            title: "Open new satellite window",
             contexts: ["action"]
         });
     });
