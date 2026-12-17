@@ -12,11 +12,11 @@ Version 1.4.0 is more selective about which tabs it moves for better compatibili
 
 Version 1.5.0 adds a settings page (click the OneWindow toolbar icon or open it from the Extensions page), a proper extension icon, and an option to keep browser windows from closing when the last tab is closed by maintaining an inactive blank spare tab at the end of the tab strip. Switching to the spare tab replaces it with a new tab page, and opening another tab replaces it automatically.
 
-Version 2.0.0 is an opinionated, zero-settings redesign ("A new sovereign way to manage windows"):
+Version 2.0.0 is an opinionated, zero-settings redesign ("One window to rule them all."):
 
 - **Main Window:** Uses a pinned **Main Window** indicator tab (blue squircle **1** icon, locked at the start of the tab strip) with quick actions to open a new window or merge all windows, and automatically opens a fresh New Tab whenever the last unpinned tab is closed so your main window never accidentally closes.
 - **Exempt Separate Windows:** Drag a tab out of the main window, use Chrome's *Move tab to another window*, or use the right-click context menu on links / the OneWindow toolbar icon to open an **exempt** window. Exempt windows display a pinned **Exempt Window** indicator tab (blue flyout arrow **↗** icon) with actions to merge that window, merge all windows, or close the indicator tab, and they close normally when their last tab is closed.
-- **Toolbar Popup & Window Switcher:** Clicking the OneWindow toolbar icon opens a compact popup listing your Main Window first followed by Exempt Windows (most recent first, showing the first tab's title and `+X more`), plus one-click *Open new window* and *Merge all windows* buttons.
+- **Toolbar Popup & Window Switcher:** Clicking the OneWindow toolbar icon opens a compact popup listing your Main Window first followed by Exempt Windows (most recent first, showing the active tab's title and `+X more`), plus one-click *Open new window* and *Merge all windows* buttons.
 - **Smart Merging & Shortcuts:** Merging windows back into the main window preserves pinned tabs and merges tab groups by name (keeping the main window's group color). Optional keyboard shortcuts for *Open new separate window* and *Merge all windows* can be bound in `chrome://extensions/shortcuts`.
 - **Mobile Chromium (Android / Kiwi):** Automatically sticks to the core "keep all tabs in one window" behavior without desktop indicator tabs or context menus.
 

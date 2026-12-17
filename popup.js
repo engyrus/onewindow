@@ -58,10 +58,10 @@ async function renderWindows() {
     for (const { win, isMain } of ordered) {
         const tabs = win.tabs || [];
         const realTabs = tabs.filter(t => !isIndicatorTab(t));
-        const firstTab = realTabs[0] || tabs[0];
+        const activeTab = tabs.find(t => t.active && !isIndicatorTab(t)) || realTabs[0] || tabs[0];
         const othersCount = Math.max(0, realTabs.length - 1);
         const roleLabel = isMain ? "Main Window" : "Exempt Window";
-        const tabTitle = firstTab?.title || roleLabel;
+        const tabTitle = activeTab?.title || roleLabel;
 
         const btn = document.createElement("button");
         btn.type = "button";
@@ -91,17 +91,19 @@ async function renderWindows() {
         btn.appendChild(img);
         btn.appendChild(info);
 
-        btn.addEventListener("click", async () => {
-            try {
-                await chrome.windows.update(win.id, { focused: true });
-            } catch {
-                // ignore
-            }
+        btn.addEventListener("click", () => {
+            chrome.runtime.sendMessage({ action: "focus-window", windowId: win.id }).catch(() => {});
             window.close();
         });
 
         listEl.appendChild(btn);
     }
+
+    chrome.windows.onFocusChanged.addListener((winId) => {
+        if (winId !== chrome.windows.WINDOW_ID_NONE && winId !== currentWin.id) {
+            window.close();
+        }
+    });
 }
 
 document.getElementById("open-new-window").addEventListener("click", async () => {

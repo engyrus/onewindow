@@ -435,6 +435,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const window_id = sender.tab?.windowId;
             const tab_id = sender.tab?.id;
             switch (message?.action) {
+                case "focus-window":
+                    if (message.windowId !== undefined) {
+                        await chrome.windows.update(message.windowId, { focused: true });
+                    }
+                    break;
                 case "open-separate-window":
                     await open_in_separate_window();
                     break;
