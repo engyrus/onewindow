@@ -17,12 +17,3 @@ document.getElementById("merge-all-windows").addEventListener("click", () => {
 document.getElementById("close-this-tab").addEventListener("click", () => {
     sendAction("close-indicator-tab");
 });
-
-document.getElementById("never-show-tab").addEventListener("click", () => {
-    sendAction("disable-indicator-tabs");
-});
-
-document.getElementById("open-settings").addEventListener("click", (e) => {
-    e.preventDefault();
-    chrome.runtime.openOptionsPage();
-});

@@ -13,7 +13,3 @@ document.getElementById("open-new-window").addEventListener("click", () => {
 document.getElementById("merge-all-windows").addEventListener("click", () => {
     sendAction("merge-all-windows");
 });
-
-document.getElementById("open-settings").addEventListener("click", () => {
-    chrome.runtime.openOptionsPage();
-});

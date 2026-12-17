@@ -14,20 +14,21 @@ function log(msg) {
   // console.log(msg);
 }
 
-async function get_default_settings() {
-    let is_mobile = false;
+// Detect mobile Android browsers (e.g. Kiwi) via Chromium's platform API.
+// On mobile, OneWindow only keeps tabs in a single window (no desktop indicator tabs,
+// context menus, or exempt-window tear-off).
+let cached_is_mobile = null;
+async function is_mobile() {
+    if (cached_is_mobile !== null) {
+        return cached_is_mobile;
+    }
     try {
         const info = await chrome.runtime.getPlatformInfo();
-        is_mobile = info.os === "android";
+        cached_is_mobile = info.os === "android";
     } catch {
-        // fall back to desktop defaults
+        cached_is_mobile = false;
     }
-    return {
-        keepTabsInOneWindow: true,
-        useBlankTab: true,
-        allowExemptWindows: !is_mobile,
-        useExemptIndicatorTab: true
-    };
+    return cached_is_mobile;
 }
 
 const MAIN_TAB_URL = chrome.runtime.getURL("main.html");
@@ -41,12 +42,8 @@ function is_exempt_indicator_tab(tab) {
     return tab.url === EXEMPT_TAB_URL || tab.pendingUrl === EXEMPT_TAB_URL;
 }
 
-async function get_settings() {
-    return await chrome.storage.sync.get(await get_default_settings());
-}
-
 async function get_exempt_window_ids() {
-    const { exempt_window_ids = [] } = await chrome.storage.session.get("exempt_window_ids");
+    const { exempt_window_ids = [] } = await chrome.storage.local.get("exempt_window_ids");
     return exempt_window_ids;
 }
 
@@ -54,7 +51,7 @@ async function add_exempt_window_id(window_id) {
     const exempt_window_ids = await get_exempt_window_ids();
     if (!exempt_window_ids.includes(window_id)) {
         exempt_window_ids.push(window_id);
-        await chrome.storage.session.set({ exempt_window_ids });
+        await chrome.storage.local.set({ exempt_window_ids });
     }
 }
 
@@ -62,12 +59,12 @@ async function remove_exempt_window_id(window_id) {
     const exempt_window_ids = await get_exempt_window_ids();
     const updated = exempt_window_ids.filter(id => id !== window_id);
     if (updated.length !== exempt_window_ids.length) {
-        await chrome.storage.session.set({ exempt_window_ids: updated });
+        await chrome.storage.local.set({ exempt_window_ids: updated });
     }
 }
 
 async function get_dismissed_indicator_window_ids() {
-    const { dismissed_indicator_window_ids = [] } = await chrome.storage.session.get("dismissed_indicator_window_ids");
+    const { dismissed_indicator_window_ids = [] } = await chrome.storage.local.get("dismissed_indicator_window_ids");
     return dismissed_indicator_window_ids;
 }
 
@@ -75,7 +72,7 @@ async function add_dismissed_indicator_window_id(window_id) {
     const ids = await get_dismissed_indicator_window_ids();
     if (!ids.includes(window_id)) {
         ids.push(window_id);
-        await chrome.storage.session.set({ dismissed_indicator_window_ids: ids });
+        await chrome.storage.local.set({ dismissed_indicator_window_ids: ids });
     }
 }
 
@@ -83,7 +80,7 @@ async function remove_dismissed_indicator_window_id(window_id) {
     const ids = await get_dismissed_indicator_window_ids();
     const updated = ids.filter(id => id !== window_id);
     if (updated.length !== ids.length) {
-        await chrome.storage.session.set({ dismissed_indicator_window_ids: updated });
+        await chrome.storage.local.set({ dismissed_indicator_window_ids: updated });
     }
 }
 
@@ -96,8 +93,7 @@ async function ensure_exempt_indicator_tab(window_id, tries = 0) {
     creating_indicator_windows.add(window_id);
     let retrying = false;
     try {
-        const settings = await get_settings();
-        if (!settings.useExemptIndicatorTab) {
+        if (await is_mobile()) {
             return;
         }
         const exempt_window_ids = await get_exempt_window_ids();
@@ -181,7 +177,7 @@ async function close_if_only_indicator_tab(window_id, tries = 0) {
 async function open_in_separate_window(url) {
     try {
         // Start on about:blank (ignored by gather_tabs) so tabs.onCreated cannot yank it
-        // before win.id is persisted to exempt_window_ids in chrome.storage.session.
+        // before win.id is persisted to exempt_window_ids in chrome.storage.local.
         const win = await chrome.windows.create({ url: "about:blank", type: "normal", focused: true });
         await add_exempt_window_id(win.id);
         const blank_tab_id = win.tabs?.[0]?.id;
@@ -291,7 +287,7 @@ async function merge_single_window(window_id) {
         await remove_dismissed_indicator_window_id(window_id);
         const exempt_window_ids = await get_exempt_window_ids();
         const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
-        let { main_window_id } = await chrome.storage.session.get("main_window_id");
+        let { main_window_id } = await chrome.storage.local.get("main_window_id");
         if (main_window_id === undefined ||
             main_window_id === window_id ||
             !normal_windows.some(w => w.id === main_window_id)) {
@@ -304,7 +300,7 @@ async function merge_single_window(window_id) {
 
         if (main_window_id === undefined) {
             // No other normal window exists; promote this window to main
-            await chrome.storage.session.set({ main_window_id: window_id });
+            await chrome.storage.local.set({ main_window_id: window_id });
             await remove_exempt_indicator_tabs(window_id, false);
             await ensure_main_indicator_tab(window_id);
             return;
@@ -337,8 +333,8 @@ async function merge_single_window(window_id) {
 // Clear all exempt windows and gather all normal windows back into the main window
 async function merge_all_windows() {
     try {
-        await chrome.storage.session.remove(["exempt_window_ids", "dismissed_indicator_window_ids"]);
-        let { main_window_id } = await chrome.storage.session.get("main_window_id");
+        await chrome.storage.local.remove(["exempt_window_ids", "dismissed_indicator_window_ids"]);
+        let { main_window_id } = await chrome.storage.local.get("main_window_id");
         const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
         if (main_window_id === undefined || !normal_windows.some(w => w.id === main_window_id)) {
             let fallback_id;
@@ -353,7 +349,7 @@ async function merge_all_windows() {
             main_window_id = fallback_id ?? normal_windows[0]?.id;
         }
         if (main_window_id !== undefined) {
-            await gather_tabs(main_window_id, 0, undefined, true);
+            await gather_tabs(main_window_id, 0);
             await remove_exempt_indicator_tabs(undefined, true);
             await ensure_main_indicator_tab(main_window_id);
             await chrome.windows.update(main_window_id, { focused: true });
@@ -367,16 +363,16 @@ async function sync_context_menus() {
     if (!chrome.contextMenus) {
         return;
     }
-    const settings = await get_settings();
+    const mobile = await is_mobile();
     chrome.contextMenus.removeAll(() => {
+        if (mobile) {
+            return;
+        }
         chrome.contextMenus.create({
             id: "merge-all-windows",
             title: "Merge all windows",
             contexts: ["action"]
         });
-        if (!settings.allowExemptWindows) {
-            return;
-        }
         chrome.contextMenus.create({
             id: "open-link-separate-window",
             title: "Open link in separate window",
@@ -396,15 +392,13 @@ chrome.runtime.onInstalled.addListener(() => {
 
 if (chrome.contextMenus) {
     chrome.contextMenus.onClicked.addListener(async (info) => {
-        if (info.menuItemId === "merge-all-windows") {
-            await merge_all_windows();
-            return;
-        }
-        const settings = await get_settings();
-        if (!settings.allowExemptWindows) {
+        if (await is_mobile()) {
             return;
         }
         switch (info.menuItemId) {
+            case "merge-all-windows":
+                await merge_all_windows();
+                break;
             case "open-link-separate-window":
                 if (info.linkUrl) {
                     await open_in_separate_window(info.linkUrl);
@@ -420,6 +414,9 @@ if (chrome.contextMenus) {
 if (chrome.commands) {
     chrome.commands.onCommand.addListener(async (command) => {
         log(`commands.onCommand: ${command}`);
+        if (await is_mobile()) {
+            return;
+        }
         switch (command) {
             case "open-separate-window":
                 await open_in_separate_window();
@@ -431,7 +428,7 @@ if (chrome.commands) {
     });
 }
 
-// Handle button actions sent from exempt.html indicator tabs
+// Handle button actions sent from popup.html, main.html, and exempt.html
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
         try {
@@ -457,10 +454,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                         await remove_tab_with_retry(tab_id);
                     }
                     break;
-                case "disable-indicator-tabs":
-                    await chrome.storage.sync.set({ useExemptIndicatorTab: false });
-                    await remove_exempt_indicator_tabs(undefined, false);
-                    break;
             }
             sendResponse({ ok: true });
         } catch (e) {
@@ -471,22 +464,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
 });
 
-// Clicking the extension toolbar icon opens the same settings UI as the Extensions page
-chrome.action.onClicked.addListener(() => {
-    chrome.runtime.openOptionsPage();
-});
-
 // gather tabs to the main window. if no main window is established, use window ID passed in
-async function gather_tabs(a_window_id, tries, post_func, force = false) {
-    const settings = await get_settings();
-    if (!force && !settings.keepTabsInOneWindow) {
-        return;
-    }
+async function gather_tabs(a_window_id, tries, post_func) {
     tries = tries || 0;
     log(`gather tabs given window ${a_window_id}`);
     let windows = await chrome.windows.getAll();
     const exempt_window_ids = await get_exempt_window_ids();
-    let { main_window_id } = await chrome.storage.session.get("main_window_id");
+    let { main_window_id } = await chrome.storage.local.get("main_window_id");
     if (main_window_id !== undefined &&
         (!windows.some(w => w.id === main_window_id && w.type === "normal") ||
          exempt_window_ids.includes(main_window_id))) {
@@ -499,7 +483,7 @@ async function gather_tabs(a_window_id, tries, post_func, force = false) {
             windows.some(w => w.id === a_window_id && w.type === "normal")) {
             log(`using window ${a_window_id} as main window`);
             main_window_id = a_window_id;
-            await chrome.storage.session.set({ main_window_id: main_window_id });
+            await chrome.storage.local.set({ main_window_id: main_window_id });
         } else {
             log(`no main window has been set`);
         }
@@ -524,7 +508,7 @@ async function gather_tabs(a_window_id, tries, post_func, force = false) {
                         log(`unable to gather tabs, will try again in 100ms; try ${tries}`);
                         if (tries < 5) {
                             setTimeout(() => {
-                                gather_tabs(main_window_id, tries + 1, post_func, force);
+                                gather_tabs(main_window_id, tries + 1, post_func);
                             }, 100);
                         }
                         return;
@@ -554,9 +538,9 @@ chrome.windows.onRemoved.addListener(
         log("windows.onRemoved");
         await remove_exempt_window_id(this_window_id);
         await remove_dismissed_indicator_window_id(this_window_id);
-        const { main_window_id } = await chrome.storage.session.get("main_window_id");
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
         if (this_window_id === main_window_id) {
-            await chrome.storage.session.remove("main_window_id");
+            await chrome.storage.local.remove("main_window_id");
         }
     }
 );
@@ -571,27 +555,24 @@ chrome.tabs.onCreated.addListener(
             if (exempt_window_ids.includes(this_window_id)) {
                 return;
             }
-            const settings = await get_settings();
-            if (settings.keepTabsInOneWindow) {
-                await gather_tabs(this_window_id, 0, async () => {
-                    log(`focusing current tab in main window`);
-                    try {
-                        const current_window = await chrome.windows.getLastFocused();
-                        let { main_window_id } = await chrome.storage.session.get("main_window_id");
-                        if (main_window_id !== undefined) {
-                            if (current_window.id !== main_window_id) {
-                                await chrome.windows.update(main_window_id, {focused: true});
-                            }
-                            const [current_tab] = await chrome.tabs.query({active: true, windowId: main_window_id});
-                            if (current_tab?.id !== this_tab.id) {
-                                await chrome.tabs.update(this_tab.id, {active: true});
-                            }
+            await gather_tabs(this_window_id, 0, async () => {
+                log(`focusing current tab in main window`);
+                try {
+                    const current_window = await chrome.windows.getLastFocused();
+                    let { main_window_id } = await chrome.storage.local.get("main_window_id");
+                    if (main_window_id !== undefined) {
+                        if (current_window.id !== main_window_id) {
+                            await chrome.windows.update(main_window_id, {focused: true});
                         }
-                    } catch (e) {
-                        log(`unable to focus tab in main window: ${e}`);
+                        const [current_tab] = await chrome.tabs.query({active: true, windowId: main_window_id});
+                        if (current_tab?.id !== this_tab.id) {
+                            await chrome.tabs.update(this_tab.id, {active: true});
+                        }
                     }
-                });
-            }
+                } catch (e) {
+                    log(`unable to focus tab in main window: ${e}`);
+                }
+            });
         }, 1);
     }
 );
@@ -609,7 +590,7 @@ async function remove_tab_with_retry(tab_id, tries = 0) {
     }
 }
 
-// Keep a pinned "Main Window" indicator tab at index 0 in the main window
+// Keep a pinned "Main Window" indicator tab at index 0 in the main window (desktop only)
 // so closing the last unpinned tab never closes the window
 let creating_main_indicator = false;
 async function ensure_main_indicator_tab(window_id, tries = 0) {
@@ -619,19 +600,16 @@ async function ensure_main_indicator_tab(window_id, tries = 0) {
     creating_main_indicator = true;
     let retrying = false;
     try {
-        const settings = await get_settings();
-        if (!settings.useBlankTab) {
+        if (await is_mobile()) {
             return;
         }
         const exempt_window_ids = await get_exempt_window_ids();
         const normal_windows = (await chrome.windows.getAll()).filter(
             w => w.type === "normal" && !exempt_window_ids.includes(w.id)
         );
-        const target_windows = settings.keepTabsInOneWindow
-            ? (normal_windows.length === 1 && (window_id === undefined || normal_windows[0].id === window_id)
-                ? normal_windows
-                : [])
-            : normal_windows.filter(w => window_id === undefined || w.id === window_id);
+        const target_windows = (normal_windows.length === 1 && (window_id === undefined || normal_windows[0].id === window_id))
+            ? normal_windows
+            : [];
 
         for (const w of target_windows) {
             const tabs = await chrome.tabs.query({ windowId: w.id });
@@ -661,32 +639,7 @@ async function ensure_main_indicator_tab(window_id, tries = 0) {
     }
 }
 
-async function remove_main_indicator_tabs(window_id) {
-    try {
-        const query = window_id !== undefined ? { windowId: window_id } : {};
-        const tabs = await chrome.tabs.query(query);
-        const by_window = new Map();
-        for (const t of tabs) {
-            if (!by_window.has(t.windowId)) {
-                by_window.set(t.windowId, []);
-            }
-            by_window.get(t.windowId).push(t);
-        }
-        for (const [, win_tabs] of by_window) {
-            const indicator_tabs = win_tabs.filter(is_main_indicator_tab);
-            if (indicator_tabs.length === 0 || indicator_tabs.length >= win_tabs.length) {
-                continue;
-            }
-            for (const t of indicator_tabs) {
-                await remove_tab_with_retry(t.id);
-            }
-        }
-    } catch (e) {
-        log(`unable to remove main indicator tabs: ${e}`);
-    }
-}
-
-// When the last non-pinned tab in a non-exempt normal window is closed or detached,
+// When the last non-pinned tab in the main window is closed or detached (desktop only),
 // open a fresh New Tab to replace it (without specifying a URL so custom NTP extensions work)
 const creating_unpinned_windows = new Set();
 async function ensure_unpinned_tab(window_id, tries = 0) {
@@ -696,8 +649,7 @@ async function ensure_unpinned_tab(window_id, tries = 0) {
     creating_unpinned_windows.add(window_id);
     let retrying = false;
     try {
-        const settings = await get_settings();
-        if (!settings.useBlankTab) {
+        if (await is_mobile()) {
             return;
         }
         const exempt_window_ids = await get_exempt_window_ids();
@@ -782,12 +734,15 @@ chrome.tabs.onUpdated.addListener(
     }
 );
 
-// When a tab is dragged out of a window:
+// When a tab is dragged out of a window (desktop only):
 // - from an exempt window: close the exempt window if only its indicator tab remains
 // - from the main window: open a new tab if no unpinned tabs remain
 chrome.tabs.onDetached.addListener(
     async (tabId, detachInfo) => {
         log(`tabs.onDetached from window ${detachInfo.oldWindowId}`);
+        if (await is_mobile()) {
+            return;
+        }
         try {
             const exempt_window_ids = await get_exempt_window_ids();
             if (exempt_window_ids.includes(detachInfo.oldWindowId)) {
@@ -802,20 +757,20 @@ chrome.tabs.onDetached.addListener(
 );
 
 // When a tab is dragged out of a window (or moved via Chrome's "Move tab to another window"),
-// automatically exempt the destination window if it isn't the main window, and update indicator tabs
+// automatically exempt the destination window if it isn't the main window (desktop only)
 chrome.tabs.onAttached.addListener(
     async (tabId, attachInfo) => {
         log(`tabs.onAttached to window ${attachInfo.newWindowId}`);
+        if (await is_mobile()) {
+            return;
+        }
         try {
             const attached_tab = await chrome.tabs.get(tabId);
             if (is_exempt_indicator_tab(attached_tab) || is_main_indicator_tab(attached_tab)) {
                 return;
             }
-            const settings = await get_settings();
-            const { main_window_id } = await chrome.storage.session.get("main_window_id");
-            if (settings.keepTabsInOneWindow &&
-                main_window_id !== undefined &&
-                attachInfo.newWindowId !== main_window_id) {
+            const { main_window_id } = await chrome.storage.local.get("main_window_id");
+            if (main_window_id !== undefined && attachInfo.newWindowId !== main_window_id) {
                 const win = await chrome.windows.get(attachInfo.newWindowId);
                 if (win.type === "normal") {
                     await add_exempt_window_id(attachInfo.newWindowId);
@@ -828,13 +783,13 @@ chrome.tabs.onAttached.addListener(
     }
 );
 
-// When a tab is closed:
+// When a tab is closed (desktop only):
 // - in an exempt window: close the window if only the indicator tab remains, or restore the indicator tab if it was closed manually
 // - in the main window: restore the pinned indicator tab if closed manually, and open a new tab if the last unpinned tab was closed
 chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
         log("tabs.onRemoved");
-        if (removeInfo.isWindowClosing) {
+        if (removeInfo.isWindowClosing || await is_mobile()) {
             return;
         }
         try {
@@ -856,63 +811,50 @@ chrome.tabs.onRemoved.addListener(
     }
 );
 
-// Wake service worker on browser startup and ensure the main indicator tab exists
+// Wake service worker on fresh browser startup: clear stale window IDs from the previous session
 chrome.runtime.onStartup.addListener(
     async () => {
         log("runtime.onStartup");
-        await sync_context_menus();
-        await ensure_main_indicator_tab();
-    }
-);
-
-// React immediately when the user toggles settings
-chrome.storage.onChanged.addListener(
-    async (changes, areaName) => {
-        if (areaName !== "sync") {
-            return;
-        }
-        if (changes.allowExemptWindows) {
+        try {
+            await chrome.storage.local.remove([
+                "main_window_id",
+                "exempt_window_ids",
+                "dismissed_indicator_window_ids"
+            ]);
             await sync_context_menus();
-        }
-        if (changes.keepTabsInOneWindow?.newValue === true) {
-            try {
-                const current_window = await chrome.windows.getLastFocused();
-                await gather_tabs(current_window.id);
-            } catch (e) {
-                log(`unable to gather windows after enabling setting: ${e}`);
-            }
-        }
-        if (changes.useBlankTab?.newValue === true) {
+            const current_window = await chrome.windows.getLastFocused();
+            await gather_tabs(current_window.id);
             await ensure_main_indicator_tab();
-        } else if (changes.useBlankTab?.newValue === false) {
-            await remove_main_indicator_tabs();
-        }
-        if (changes.useExemptIndicatorTab?.newValue === true) {
-            try {
-                await chrome.storage.session.remove("dismissed_indicator_window_ids");
-                const exempt_window_ids = await get_exempt_window_ids();
-                for (const wid of exempt_window_ids) {
-                    await ensure_exempt_indicator_tab(wid);
-                }
-            } catch (e) {
-                log(`unable to add indicator tabs after enabling setting: ${e}`);
-            }
-        } else if (changes.useExemptIndicatorTab?.newValue === false) {
-            await remove_exempt_indicator_tabs(undefined, false);
+        } catch (e) {
+            log(`unable to initialize on startup: ${e}`);
         }
     }
 );
 
 log("loaded OneWindow");
 
-// Gather tabs from other windows into the main window when extension is loaded/enabled
+// On extension load/reload, prune any closed window IDs, gather non-exempt windows,
+// and restore pinned indicator tabs for the main window and any surviving exempt windows
 (async () => {
     log("gather windows at init");
     try {
+        const open_normal_ids = new Set(
+            (await chrome.windows.getAll()).filter(w => w.type === "normal").map(w => w.id)
+        );
+        const exempt_window_ids = (await get_exempt_window_ids()).filter(id => open_normal_ids.has(id));
+        const dismissed_ids = (await get_dismissed_indicator_window_ids()).filter(id => open_normal_ids.has(id));
+        await chrome.storage.local.set({
+            exempt_window_ids,
+            dismissed_indicator_window_ids: dismissed_ids
+        });
+
         const current_window = await chrome.windows.getLastFocused();
         await gather_tabs(current_window.id);
+        await ensure_main_indicator_tab();
+        for (const wid of exempt_window_ids) {
+            await ensure_exempt_indicator_tab(wid);
+        }
     } catch (e) {
         log(`unable to gather windows at init: ${e}`);
     }
-    await ensure_main_indicator_tab();
 })();
