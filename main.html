@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Main Window</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4ed8'/%3E%3Cpath d='M11.5 11.2L17 7.5h3v17h-3.8V11.8l-3.4 2.2zM11.5 22h11v3h-11z' fill='%23ffffff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f9fafb;
+    --card-bg: #ffffff;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+    --btn-bg: #f3f4f6;
+    --btn-hover: #e5e7eb;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #18191c;
+      --card-bg: #202124;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --border: #3c4043;
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --btn-bg: #2d2f33;
+      --btn-hover: #3c4043;
+    }
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  .card {
+    width: 100%;
+    max-width: 440px;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
+  .header img {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .description {
+    margin: 0 0 20px 0;
+    color: var(--muted);
+  }
+
+  .actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  button {
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: center;
+  }
+
+  button:hover {
+    background: var(--btn-hover);
+  }
+
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    button.primary {
+      color: #111827;
+    }
+  }
+
+  button.primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <img src="icons/icon48.png" alt="OneWindow icon">
+      <h1>Main Window</h1>
+    </div>
+    <p class="description">
+      This is your main OneWindow browser window. Closing the last unpinned tab opens a new tab instead of closing the window.
+    </p>
+    <div class="actions">
+      <button type="button" id="open-new-window" class="primary">Open new window</button>
+      <button type="button" id="merge-all-windows">Merge all windows</button>
+      <button type="button" id="open-settings">Settings</button>
+    </div>
+  </main>
+
+  <script src="main.js"></script>
+</body>
+</html>
