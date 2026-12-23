@@ -128,6 +128,89 @@
     background: var(--accent-hover);
     border-color: var(--accent-hover);
   }
+
+  .groups-section {
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+  }
+
+  .groups-section[hidden] {
+    display: none;
+  }
+
+  .groups-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 8px;
+  }
+
+  .groups-header h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .groups-col-label {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .group-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .group-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    margin: 0 -8px;
+    border-radius: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .group-row:hover {
+    background: var(--btn-bg);
+  }
+
+  .group-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .group-name {
+    flex: 1;
+    min-width: 0;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .group-row input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .groups-hint {
+    margin: 10px 0 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -143,6 +226,14 @@
       <button type="button" id="open-new-window" class="primary">Open new window</button>
       <button type="button" id="merge-all-windows">Merge all windows</button>
     </div>
+    <section id="groups-section" class="groups-section" hidden>
+      <div class="groups-header">
+        <h2>Tab Groups</h2>
+        <span class="groups-col-label">Auto-collapse</span>
+      </div>
+      <div id="group-list" class="group-list"></div>
+      <p class="groups-hint">Tip: You can also add or remove a trailing <code>-</code> on any group name directly.</p>
+    </section>
   </main>
 
   <script src="main.js"></script>

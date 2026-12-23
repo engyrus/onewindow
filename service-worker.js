@@ -461,6 +461,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                         await remove_tab_with_retry(tab_id);
                     }
                     break;
+                case "set-group-autocollapse":
+                    if (message.groupId !== undefined) {
+                        await set_group_autocollapse(message.groupId, Boolean(message.enabled));
+                    }
+                    break;
             }
             sendResponse({ ok: true });
         } catch (e) {
@@ -1013,7 +1018,7 @@ async function auto_group_main_window(tries = 0) {
                 continue;
             }
             const g_tabs = tabs.filter(t => t.groupId === g.id && !t.pinned);
-            if (g_tabs.length < 2) {
+            if (g_tabs.length < 1) {
                 continue;
             }
             const keys = new Set(g_tabs.map(t => get_domain_key(t.pendingUrl || t.url)));
@@ -1074,29 +1079,16 @@ async function auto_group_main_window(tries = 0) {
             tabs_by_key.get(key).push(t);
         }
 
-        // Dissolve any tracked auto-group that now has fewer than 2 tabs
-        for (const [key, entry] of Object.entries(auto_groups)) {
-            const group_tabs = tabs.filter(t => !t.pinned && t.groupId === entry.groupId);
-            if (group_tabs.length < 2) {
-                for (const t of group_tabs) {
-                    if (t.id !== undefined) {
-                        await chrome.tabs.ungroup(t.id);
-                    }
-                }
-                delete auto_groups[key];
-                auto_groups_changed = true;
-            }
-        }
-
-        // Create or update auto-groups for each domain key with 2+ eligible tabs
+        // Create new auto-groups for domains with 2+ eligible tabs, and keep existing auto-groups updated
+        // (existing auto-groups are never automatically dissolved when they drop down to 1 tab)
         for (const [key, domain_tabs] of tabs_by_key) {
-            if (domain_tabs.length < 2) {
+            const entry = auto_groups[key];
+            const has_existing = Boolean(entry && existing_group_by_id.has(entry.groupId));
+            if (!has_existing && domain_tabs.length < 2) {
                 continue;
             }
-            const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
-            const entry = auto_groups[key];
 
-            if (entry && existing_group_by_id.has(entry.groupId)) {
+            if (has_existing) {
                 const ungrouped_ids = domain_tabs
                     .filter(t => t.groupId !== entry.groupId)
                     .map(t => t.id);
@@ -1104,13 +1096,19 @@ async function auto_group_main_window(tries = 0) {
                     await chrome.tabs.group({ groupId: entry.groupId, tabIds: ungrouped_ids });
                 }
                 const current_group = existing_group_by_id.get(entry.groupId);
-                if (current_group && current_group.title !== desired_title) {
-                    entry.lastAutoTitle = desired_title;
-                    auto_groups_changed = true;
-                    await chrome.storage.local.set({ auto_groups });
-                    await update_tab_group_programmatically(entry.groupId, { title: desired_title });
+                // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
+                // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab)
+                if (current_group && (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim())) {
+                    const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
+                    if (current_group.title !== desired_title) {
+                        entry.lastAutoTitle = desired_title;
+                        auto_groups_changed = true;
+                        await chrome.storage.local.set({ auto_groups });
+                        await update_tab_group_programmatically(entry.groupId, { title: desired_title });
+                    }
                 }
             } else {
+                const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
                 const desired_color = custom_colors[key] || color_for_domain_key(key);
                 const tab_ids = domain_tabs.map(t => t.id);
                 const new_group_id = await chrome.tabs.group({
@@ -1134,6 +1132,9 @@ async function auto_group_main_window(tries = 0) {
         if (auto_groups_changed) {
             await chrome.storage.local.set({ auto_groups });
         }
+
+        // Keep layout tidy: pinned tabs -> tab groups (preserving relative order) -> ungrouped tabs
+        await keep_groups_before_ungrouped(main_window_id);
     } catch (e) {
         log(`unable to auto-group tabs (try ${tries}): ${e}`);
         if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
@@ -1152,6 +1153,129 @@ async function auto_group_main_window(tries = 0) {
         }
     }
 }
+
+// Keep all tab groups contiguous right after pinned tabs so ungrouped tabs stay together at the end.
+// Preserves the relative order of groups, their collapsed state, and the relative order of ungrouped tabs.
+async function keep_groups_before_ungrouped(window_id) {
+    if (!chrome.tabGroups) {
+        return;
+    }
+    const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+    const tabs = (await chrome.tabs.query({ windowId: window_id })).sort((a, b) => a.index - b.index);
+    const pinned_count = tabs.filter(t => t.pinned).length;
+    const unpinned = tabs.slice(pinned_count);
+
+    // Quick check: if no ungrouped tab appears before a grouped tab, already in order
+    let seen_ungrouped = false;
+    let needs_reorder = false;
+    for (const t of unpinned) {
+        if (t.groupId === none_id) {
+            seen_ungrouped = true;
+        } else if (seen_ungrouped) {
+            needs_reorder = true;
+            break;
+        }
+    }
+    if (!needs_reorder) {
+        return;
+    }
+
+    // Collect distinct groups in their current relative order
+    const group_order = [];
+    const group_info = new Map();
+    for (const t of unpinned) {
+        if (t.groupId === none_id) {
+            continue;
+        }
+        if (!group_info.has(t.groupId)) {
+            group_order.push(t.groupId);
+            group_info.set(t.groupId, { start: t.index, count: 0 });
+        }
+        group_info.get(t.groupId).count++;
+    }
+
+    let target_index = pinned_count;
+    for (const group_id of group_order) {
+        const info = group_info.get(group_id);
+        if (info.start !== target_index) {
+            await chrome.tabGroups.move(group_id, { index: target_index });
+        }
+        target_index += info.count;
+    }
+}
+
+// Auto-collapse any Main Window group whose title ends with "-" when switching to a tab outside it
+function is_autocollapse_title(title) {
+    return (title || "").trim().endsWith("-");
+}
+
+async function set_group_autocollapse(group_id, enabled) {
+    if (!chrome.tabGroups) {
+        return;
+    }
+    try {
+        const group = await chrome.tabGroups.get(group_id);
+        const base = (group.title || "").trim().replace(/-+$/, "").trim();
+        const new_title = enabled ? `${base}-` : base;
+        if (new_title === group.title) {
+            return;
+        }
+        const auto_groups = await get_auto_groups();
+        for (const [key, entry] of Object.entries(auto_groups)) {
+            if (entry.groupId === group_id) {
+                entry.lastAutoTitle = new_title;
+                await chrome.storage.local.set({ auto_groups });
+                const custom_names = await get_custom_group_names();
+                if (new_title) {
+                    custom_names[key] = new_title;
+                } else {
+                    delete custom_names[key];
+                }
+                await chrome.storage.local.set({ custom_group_names: custom_names });
+                break;
+            }
+        }
+        await update_tab_group_programmatically(group_id, { title: new_title });
+        if (enabled) {
+            const [active_tab] = await chrome.tabs.query({ windowId: group.windowId, active: true });
+            if (active_tab && active_tab.groupId !== group_id && !group.collapsed) {
+                await update_tab_group_programmatically(group_id, { collapsed: true });
+            }
+        }
+    } catch (e) {
+        log(`unable to toggle auto-collapse for group ${group_id}: ${e}`);
+    }
+}
+
+async function collapse_inactive_marked_groups(window_id, active_tab_id, tries = 0) {
+    if (!chrome.tabGroups || await is_mobile()) {
+        return;
+    }
+    try {
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
+        if (main_window_id === undefined || window_id !== main_window_id) {
+            return;
+        }
+        const active_tab = await chrome.tabs.get(active_tab_id);
+        const groups = await chrome.tabGroups.query({ windowId: window_id });
+        for (const g of groups) {
+            if (is_autocollapse_title(g.title) && g.id !== active_tab.groupId && !g.collapsed) {
+                await update_tab_group_programmatically(g.id, { collapsed: true });
+            }
+        }
+    } catch (e) {
+        log(`unable to auto-collapse groups (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            setTimeout(() => {
+                collapse_inactive_marked_groups(window_id, active_tab_id, tries + 1);
+            }, 100);
+        }
+    }
+}
+
+chrome.tabs.onActivated.addListener((activeInfo) => {
+    collapse_inactive_marked_groups(activeInfo.windowId, activeInfo.tabId);
+});
 
 // Remember user-edited group names and colors permanently per domain.
 // Clearing an auto-group's name resets both its custom name and custom color to the auto-generated defaults.
