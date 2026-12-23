@@ -325,6 +325,7 @@ async function merge_single_window(window_id) {
         await remove_exempt_indicator_tabs(window_id, true);
         await ensure_main_indicator_tab(main_window_id);
         await chrome.windows.update(main_window_id, { focused: true });
+        schedule_auto_group(150);
     } catch (e) {
         log(`unable to merge window ${window_id}: ${e}`);
     }
@@ -353,6 +354,7 @@ async function merge_all_windows() {
             await remove_exempt_indicator_tabs(undefined, true);
             await ensure_main_indicator_tab(main_window_id);
             await chrome.windows.update(main_window_id, { focused: true });
+            schedule_auto_group(150);
         }
     } catch (e) {
         log(`unable to merge all windows: ${e}`);
@@ -558,6 +560,7 @@ chrome.tabs.onCreated.addListener(
         setTimeout(async () => {
             const exempt_window_ids = await get_exempt_window_ids();
             if (exempt_window_ids.includes(this_window_id)) {
+                await dedupe_internal_tab(this_tab);
                 return;
             }
             await gather_tabs(this_window_id, 0, async () => {
@@ -578,6 +581,7 @@ chrome.tabs.onCreated.addListener(
                     log(`unable to focus tab in main window: ${e}`);
                 }
             });
+            await dedupe_internal_tab(this_tab);
         }, 1);
     }
 );
@@ -731,17 +735,524 @@ chrome.tabs.onMoved.addListener(
     }
 );
 
+// --- Heuristic auto-grouping by domain in the Main Window (desktop only) ---
+// Groups 2+ unpinned http/https tabs sharing a domain key (stripping www/m/mobile/old,
+// preserving service subdomains like docs.google.com vs mail.google.com).
+// Uses common title suffix/prefix for a friendly group name, adjusts as tabs change,
+// and permanently remembers user-edited group names per domain in chrome.storage.local.
+
+const AUTO_GROUP_COLORS = ["blue", "cyan", "green", "orange", "pink", "purple", "red", "yellow"];
+const TITLE_SEPARATOR_RE = /\s+(?:-|–|—|\||·|:)\s+|:\s+/;
+
+function is_internal_browser_url(url) {
+    if (!url || url === MAIN_TAB_URL || url === EXEMPT_TAB_URL) {
+        return false;
+    }
+    try {
+        const parsed = new URL(url);
+        const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+        if (!scheme || scheme === "http" || scheme === "https" || scheme === "file") {
+            return false;
+        }
+        if (parsed.hostname.toLowerCase() === "newtab" && (parsed.pathname === "" || parsed.pathname === "/")) {
+            return false;
+        }
+        if (scheme === "about" && (parsed.pathname === "blank" || parsed.pathname === "newtab")) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+const deduplicating_tabs = new Set();
+
+// If a tab opens/navigates to an internal browser page URL that's already open in the same window,
+// switch to and reload the existing tab, then close the duplicate tab.
+async function dedupe_internal_tab(tab, tries = 0) {
+    if (!tab || tab.id === undefined || await is_mobile()) {
+        return;
+    }
+    const url = tab.pendingUrl || tab.url;
+    if (!is_internal_browser_url(url)) {
+        return;
+    }
+    if (tries === 0 && deduplicating_tabs.has(tab.id)) {
+        return;
+    }
+    deduplicating_tabs.add(tab.id);
+    let retrying = false;
+    let existing_id;
+    try {
+        const current_tab = await chrome.tabs.get(tab.id);
+        const current_url = current_tab.pendingUrl || current_tab.url;
+        if (!is_internal_browser_url(current_url)) {
+            return;
+        }
+        const tabs = await chrome.tabs.query({ windowId: current_tab.windowId });
+        const existing = tabs.find(t =>
+            t.id !== undefined &&
+            t.id !== current_tab.id &&
+            !deduplicating_tabs.has(t.id) &&
+            (t.url === current_url || t.pendingUrl === current_url)
+        );
+        if (!existing) {
+            return;
+        }
+        existing_id = existing.id;
+        deduplicating_tabs.add(existing_id);
+
+        await chrome.tabs.update(existing_id, { active: true });
+        await chrome.tabs.reload(existing_id);
+        await remove_tab_with_retry(current_tab.id);
+    } catch (e) {
+        log(`unable to dedupe internal tab ${tab.id} (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            retrying = true;
+            setTimeout(() => {
+                dedupe_internal_tab(tab, tries + 1);
+            }, 100);
+        }
+    } finally {
+        if (!retrying) {
+            deduplicating_tabs.delete(tab.id);
+            if (existing_id !== undefined) {
+                deduplicating_tabs.delete(existing_id);
+            }
+        }
+    }
+}
+
+function get_domain_key(url) {
+    if (!url) {
+        return null;
+    }
+    try {
+        const parsed = new URL(url);
+        const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+        if (!scheme) {
+            return null;
+        }
+        if (scheme === "http" || scheme === "https") {
+            let host = parsed.hostname.toLowerCase().replace(/^(www|m|mobile|old)\./, "");
+            if (host === "docs.google.com") {
+                const first_seg = parsed.pathname.split("/").filter(Boolean)[0]?.toLowerCase();
+                if (first_seg && first_seg !== "u") {
+                    host = `${first_seg}.google.com`;
+                }
+            }
+            return host || null;
+        }
+        // Don't group blank / New Tab pages into a scheme group (any browser scheme)
+        if (parsed.hostname.toLowerCase() === "newtab" && (parsed.pathname === "" || parsed.pathname === "/")) {
+            return null;
+        }
+        if (scheme === "about" && (parsed.pathname === "blank" || parsed.pathname === "newtab")) {
+            return null;
+        }
+        return scheme;
+    } catch {
+        return null;
+    }
+}
+
+function domain_key_to_label(domain_key) {
+    return domain_key;
+}
+
+function color_for_domain_key(domain_key) {
+    let hash = 0;
+    for (let i = 0; i < domain_key.length; i++) {
+        hash = ((hash << 5) - hash + domain_key.charCodeAt(i)) | 0;
+    }
+    return AUTO_GROUP_COLORS[Math.abs(hash) % AUTO_GROUP_COLORS.length];
+}
+
+function clean_title_segment(seg) {
+    return (seg || "").replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+}
+
+function pick_consensus_segment(segments) {
+    const cleaned = segments.map(clean_title_segment).filter(Boolean);
+    if (cleaned.length < 2) {
+        return null;
+    }
+    const counts = new Map();
+    for (const seg of cleaned) {
+        counts.set(seg, (counts.get(seg) || 0) + 1);
+    }
+    let best = null;
+    let best_count = 0;
+    for (const [seg, count] of counts) {
+        if (count > best_count) {
+            best = seg;
+            best_count = count;
+        }
+    }
+    if (best && best_count >= 2 && best_count * 2 >= cleaned.length && best.length >= 2 && best.length <= 24) {
+        return best;
+    }
+    return null;
+}
+
+function infer_group_label(tabs, domain_key) {
+    if (!domain_key.includes(".")) {
+        return domain_key;
+    }
+    const usable_titles = tabs
+        .map(t => clean_title_segment(t.title))
+        .filter(title => title && !/^https?:\/\//i.test(title));
+
+    if (usable_titles.length >= 2) {
+        const split_titles = usable_titles
+            .map(title => title.split(TITLE_SEPARATOR_RE).map(clean_title_segment).filter(Boolean))
+            .filter(parts => parts.length >= 1);
+
+        if (split_titles.length >= 2) {
+            // Prefer common suffix (e.g. "Google Sheets" + "Budget - Google Sheets" -> "Google Sheets")
+            const suffixes = split_titles.map(parts => parts[parts.length - 1]);
+            const suffix = pick_consensus_segment(suffixes);
+            if (suffix) {
+                return suffix;
+            }
+            // Fall back to common prefix (e.g. "Amazon.com: ..."), stripping leading "(3) " counts
+            const prefixes = split_titles
+                .map(parts => clean_title_segment(parts[0].replace(/^\(\d+\+?\)\s*/, "")))
+                .filter(Boolean);
+            const prefix = pick_consensus_segment(prefixes);
+            if (prefix) {
+                return prefix;
+            }
+        }
+    }
+    return domain_key_to_label(domain_key);
+}
+
+async function get_auto_groups() {
+    const { auto_groups = {} } = await chrome.storage.local.get("auto_groups");
+    return auto_groups;
+}
+
+async function get_custom_group_names() {
+    const { custom_group_names = {} } = await chrome.storage.local.get("custom_group_names");
+    return custom_group_names;
+}
+
+async function get_custom_group_colors() {
+    const { custom_group_colors = {} } = await chrome.storage.local.get("custom_group_colors");
+    return custom_group_colors;
+}
+
+let auto_group_timer = null;
+let auto_grouping_in_progress = false;
+let auto_group_pending = false;
+const programmatic_group_updates = new Set();
+
+async function update_tab_group_programmatically(group_id, props) {
+    programmatic_group_updates.add(group_id);
+    try {
+        await chrome.tabGroups.update(group_id, props);
+    } finally {
+        setTimeout(() => {
+            programmatic_group_updates.delete(group_id);
+        }, 100);
+    }
+}
+
+function schedule_auto_group(delay = 150) {
+    if (auto_group_timer !== null) {
+        clearTimeout(auto_group_timer);
+    }
+    auto_group_timer = setTimeout(() => {
+        auto_group_timer = null;
+        auto_group_main_window();
+    }, delay);
+}
+
+async function auto_group_main_window(tries = 0) {
+    if (!chrome.tabGroups || await is_mobile()) {
+        return;
+    }
+    if (tries === 0 && auto_grouping_in_progress) {
+        auto_group_pending = true;
+        return;
+    }
+    auto_grouping_in_progress = true;
+    let retrying = false;
+    try {
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
+        if (main_window_id === undefined) {
+            return;
+        }
+        const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+        const [tabs, existing_groups, auto_groups, custom_names, custom_colors] = await Promise.all([
+            chrome.tabs.query({ windowId: main_window_id }),
+            chrome.tabGroups.query({ windowId: main_window_id }),
+            get_auto_groups(),
+            get_custom_group_names(),
+            get_custom_group_colors()
+        ]);
+
+        const existing_group_by_id = new Map(existing_groups.map(g => [g.id, g]));
+        let auto_groups_changed = false;
+
+        // Prune auto_groups entries whose group no longer exists in main_window_id
+        for (const [key, entry] of Object.entries(auto_groups)) {
+            if (!existing_group_by_id.has(entry.groupId)) {
+                delete auto_groups[key];
+                auto_groups_changed = true;
+            }
+        }
+
+        // Adopt any restored groups in main_window_id whose tabs all share one domain key
+        // and whose title matches the domain's custom or inferred label
+        const tracked_group_ids = new Set(Object.values(auto_groups).map(e => e.groupId));
+        for (const g of existing_groups) {
+            if (tracked_group_ids.has(g.id)) {
+                continue;
+            }
+            const g_tabs = tabs.filter(t => t.groupId === g.id && !t.pinned);
+            if (g_tabs.length < 2) {
+                continue;
+            }
+            const keys = new Set(g_tabs.map(t => get_domain_key(t.pendingUrl || t.url)));
+            if (keys.size === 1) {
+                const [only_key] = keys;
+                if (only_key && !auto_groups[only_key]) {
+                    const expected_custom = custom_names[only_key];
+                    const expected_inferred = infer_group_label(g_tabs, only_key);
+                    const expected_domain = domain_key_to_label(only_key);
+                    if (!g.title?.trim() || g.title === expected_custom || g.title === expected_inferred || g.title === expected_domain) {
+                        auto_groups[only_key] = { groupId: g.id, lastAutoTitle: g.title, lastAutoColor: g.color };
+                        tracked_group_ids.add(g.id);
+                        auto_groups_changed = true;
+                    }
+                }
+            }
+        }
+
+        // Reverse map: groupId -> domain_key for tracked auto-groups
+        const auto_key_by_group_id = new Map();
+        for (const [key, entry] of Object.entries(auto_groups)) {
+            auto_key_by_group_id.set(entry.groupId, key);
+        }
+
+        // First, ungroup any tab in a tracked auto-group that navigated to a different domain (or non-web URL)
+        for (const t of tabs) {
+            if (t.pinned || t.id === undefined || t.groupId === none_id) {
+                continue;
+            }
+            const owner_key = auto_key_by_group_id.get(t.groupId);
+            if (owner_key === undefined) {
+                continue; // user-created group, never touch
+            }
+            const tab_key = get_domain_key(t.pendingUrl || t.url);
+            if (tab_key !== owner_key) {
+                await chrome.tabs.ungroup(t.id);
+                t.groupId = none_id;
+            }
+        }
+
+        // Collect eligible unpinned tabs (either ungrouped or in a tracked auto-group) by domain key
+        const tabs_by_key = new Map();
+        for (const t of tabs) {
+            if (t.pinned || t.id === undefined || is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
+                continue;
+            }
+            const in_user_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
+            if (in_user_group) {
+                continue;
+            }
+            const key = get_domain_key(t.pendingUrl || t.url);
+            if (!key) {
+                continue;
+            }
+            if (!tabs_by_key.has(key)) {
+                tabs_by_key.set(key, []);
+            }
+            tabs_by_key.get(key).push(t);
+        }
+
+        // Dissolve any tracked auto-group that now has fewer than 2 tabs
+        for (const [key, entry] of Object.entries(auto_groups)) {
+            const group_tabs = tabs.filter(t => !t.pinned && t.groupId === entry.groupId);
+            if (group_tabs.length < 2) {
+                for (const t of group_tabs) {
+                    if (t.id !== undefined) {
+                        await chrome.tabs.ungroup(t.id);
+                    }
+                }
+                delete auto_groups[key];
+                auto_groups_changed = true;
+            }
+        }
+
+        // Create or update auto-groups for each domain key with 2+ eligible tabs
+        for (const [key, domain_tabs] of tabs_by_key) {
+            if (domain_tabs.length < 2) {
+                continue;
+            }
+            const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
+            const entry = auto_groups[key];
+
+            if (entry && existing_group_by_id.has(entry.groupId)) {
+                const ungrouped_ids = domain_tabs
+                    .filter(t => t.groupId !== entry.groupId)
+                    .map(t => t.id);
+                if (ungrouped_ids.length > 0) {
+                    await chrome.tabs.group({ groupId: entry.groupId, tabIds: ungrouped_ids });
+                }
+                const current_group = existing_group_by_id.get(entry.groupId);
+                if (current_group && current_group.title !== desired_title) {
+                    entry.lastAutoTitle = desired_title;
+                    auto_groups_changed = true;
+                    await chrome.storage.local.set({ auto_groups });
+                    await update_tab_group_programmatically(entry.groupId, { title: desired_title });
+                }
+            } else {
+                const desired_color = custom_colors[key] || color_for_domain_key(key);
+                const tab_ids = domain_tabs.map(t => t.id);
+                const new_group_id = await chrome.tabs.group({
+                    createProperties: { windowId: main_window_id },
+                    tabIds: tab_ids
+                });
+                auto_groups[key] = {
+                    groupId: new_group_id,
+                    lastAutoTitle: desired_title,
+                    lastAutoColor: desired_color
+                };
+                auto_groups_changed = true;
+                await chrome.storage.local.set({ auto_groups });
+                await update_tab_group_programmatically(new_group_id, {
+                    title: desired_title,
+                    color: desired_color
+                });
+            }
+        }
+
+        if (auto_groups_changed) {
+            await chrome.storage.local.set({ auto_groups });
+        }
+    } catch (e) {
+        log(`unable to auto-group tabs (try ${tries}): ${e}`);
+        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
+            retrying = true;
+            setTimeout(() => {
+                auto_group_main_window(tries + 1);
+            }, 100);
+        }
+    } finally {
+        if (!retrying) {
+            auto_grouping_in_progress = false;
+            if (auto_group_pending) {
+                auto_group_pending = false;
+                schedule_auto_group(100);
+            }
+        }
+    }
+}
+
+// Remember user-edited group names and colors permanently per domain.
+// Clearing an auto-group's name resets both its custom name and custom color to the auto-generated defaults.
+if (chrome.tabGroups) {
+    chrome.tabGroups.onUpdated.addListener(async (group) => {
+        if (programmatic_group_updates.has(group.id)) {
+            return;
+        }
+        try {
+            const auto_groups = await get_auto_groups();
+            for (const [key, entry] of Object.entries(auto_groups)) {
+                if (entry.groupId === group.id) {
+                    let entry_changed = false;
+                    let reset_triggered = false;
+                    if (group.title !== entry.lastAutoTitle) {
+                        entry.lastAutoTitle = group.title;
+                        entry_changed = true;
+                        const trimmed = (group.title || "").trim();
+                        const custom_names = await get_custom_group_names();
+                        if (trimmed) {
+                            if (custom_names[key] !== trimmed) {
+                                custom_names[key] = trimmed;
+                                await chrome.storage.local.set({ custom_group_names: custom_names });
+                            }
+                        } else {
+                            reset_triggered = true;
+                            if (key in custom_names) {
+                                delete custom_names[key];
+                                await chrome.storage.local.set({ custom_group_names: custom_names });
+                            }
+                            const custom_colors = await get_custom_group_colors();
+                            if (key in custom_colors) {
+                                delete custom_colors[key];
+                                await chrome.storage.local.set({ custom_group_colors: custom_colors });
+                            }
+                            const default_color = color_for_domain_key(key);
+                            if (group.color !== default_color) {
+                                entry.lastAutoColor = default_color;
+                                await chrome.storage.local.set({ auto_groups });
+                                await update_tab_group_programmatically(group.id, { color: default_color });
+                            }
+                            schedule_auto_group(0);
+                        }
+                    }
+                    if (!reset_triggered && group.color && group.color !== entry.lastAutoColor) {
+                        entry.lastAutoColor = group.color;
+                        entry_changed = true;
+                        const custom_colors = await get_custom_group_colors();
+                        if (custom_colors[key] !== group.color) {
+                            custom_colors[key] = group.color;
+                            await chrome.storage.local.set({ custom_group_colors: custom_colors });
+                        }
+                    }
+                    if (entry_changed) {
+                        await chrome.storage.local.set({ auto_groups });
+                    }
+                    break;
+                }
+            }
+        } catch (e) {
+            log(`unable to handle tabGroups.onUpdated: ${e}`);
+        }
+    });
+
+    chrome.tabGroups.onRemoved.addListener(async (group) => {
+        try {
+            const auto_groups = await get_auto_groups();
+            let changed = false;
+            for (const [key, entry] of Object.entries(auto_groups)) {
+                if (entry.groupId === group.id) {
+                    delete auto_groups[key];
+                    changed = true;
+                }
+            }
+            if (changed) {
+                await chrome.storage.local.set({ auto_groups });
+            }
+        } catch (e) {
+            log(`unable to handle tabGroups.onRemoved: ${e}`);
+        }
+    });
+}
+
 chrome.tabs.onUpdated.addListener(
     (tabId, changeInfo, tab) => {
         if (changeInfo.pinned === false && (is_main_indicator_tab(tab) || is_exempt_indicator_tab(tab))) {
             keep_indicator_tab_first(tab.windowId);
+            return;
+        }
+        if (changeInfo.url && is_internal_browser_url(changeInfo.url)) {
+            dedupe_internal_tab(tab);
+        }
+        if (changeInfo.url || changeInfo.title || changeInfo.status === "complete" || changeInfo.pinned !== undefined) {
+            schedule_auto_group(150);
         }
     }
 );
 
 // When a tab is dragged out of a window (desktop only):
 // - from an exempt window: close the exempt window if only its indicator tab remains
-// - from the main window: open a new tab if no unpinned tabs remain
+// - from the main window: open a new tab if no unpinned tabs remain and update auto-groups
 chrome.tabs.onDetached.addListener(
     async (tabId, detachInfo) => {
         log(`tabs.onDetached from window ${detachInfo.oldWindowId}`);
@@ -754,6 +1265,7 @@ chrome.tabs.onDetached.addListener(
                 await close_if_only_indicator_tab(detachInfo.oldWindowId);
             } else {
                 await ensure_unpinned_tab(detachInfo.oldWindowId);
+                schedule_auto_group(150);
             }
         } catch (e) {
             log(`unable to handle tabs.onDetached: ${e}`);
@@ -781,6 +1293,8 @@ chrome.tabs.onAttached.addListener(
                     await add_exempt_window_id(attachInfo.newWindowId);
                     await ensure_exempt_indicator_tab(attachInfo.newWindowId);
                 }
+            } else if (main_window_id !== undefined && attachInfo.newWindowId === main_window_id) {
+                schedule_auto_group(150);
             }
         } catch (e) {
             log(`unable to handle tabs.onAttached: ${e}`);
@@ -790,7 +1304,7 @@ chrome.tabs.onAttached.addListener(
 
 // When a tab is closed (desktop only):
 // - in an exempt window: close the window if only the indicator tab remains, or restore the indicator tab if it was closed manually
-// - in the main window: restore the pinned indicator tab if closed manually, and open a new tab if the last unpinned tab was closed
+// - in the main window: restore the pinned indicator tab if closed manually, open a new tab if the last unpinned tab was closed, and update auto-groups
 chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
         log("tabs.onRemoved");
@@ -813,6 +1327,7 @@ chrome.tabs.onRemoved.addListener(
         }
         await ensure_main_indicator_tab(removeInfo.windowId);
         await ensure_unpinned_tab(removeInfo.windowId);
+        schedule_auto_group(150);
     }
 );
 
@@ -865,6 +1380,9 @@ async function reconcile_windows(is_fresh_startup = false) {
             exempt_window_ids,
             dismissed_indicator_window_ids: dismissed_ids
         };
+        if (is_fresh_startup) {
+            updates.auto_groups = {};
+        }
         if (main_window_id !== undefined) {
             updates.main_window_id = main_window_id;
         } else {
@@ -896,6 +1414,7 @@ async function reconcile_windows(is_fresh_startup = false) {
         for (const wid of exempt_window_ids) {
             await ensure_exempt_indicator_tab(wid);
         }
+        schedule_auto_group(250);
     } catch (e) {
         log(`unable to reconcile windows: ${e}`);
     }
