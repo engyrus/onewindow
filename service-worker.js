@@ -949,10 +949,73 @@ async function get_custom_group_colors() {
     return custom_group_colors;
 }
 
+// Persistent URL -> { title, color } overrides for user/task-based groups (URL stripped of #hash)
+function normalize_url_for_override(url) {
+    if (!url || url === MAIN_TAB_URL || url === EXEMPT_TAB_URL) {
+        return null;
+    }
+    try {
+        const parsed = new URL(url);
+        const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+        if (!scheme) {
+            return null;
+        }
+        if (parsed.hostname.toLowerCase() === "newtab" && (parsed.pathname === "" || parsed.pathname === "/")) {
+            return null;
+        }
+        if (scheme === "about" && (parsed.pathname === "blank" || parsed.pathname === "newtab")) {
+            return null;
+        }
+        parsed.hash = "";
+        return parsed.href;
+    } catch {
+        return null;
+    }
+}
+
+async function get_url_group_overrides() {
+    const { url_group_overrides = {} } = await chrome.storage.local.get("url_group_overrides");
+    return url_group_overrides;
+}
+
 let auto_group_timer = null;
 let auto_grouping_in_progress = false;
 let auto_group_pending = false;
 const programmatic_group_updates = new Set();
+const programmatic_tab_group_moves = new Set();
+const pending_new_task_groups = new Set();
+
+async function group_tabs_programmatically(options) {
+    const ids = Array.isArray(options.tabIds) ? options.tabIds : [options.tabIds];
+    for (const id of ids) {
+        programmatic_tab_group_moves.add(id);
+    }
+    try {
+        return await chrome.tabs.group(options);
+    } finally {
+        setTimeout(() => {
+            for (const id of ids) {
+                programmatic_tab_group_moves.delete(id);
+            }
+        }, 150);
+    }
+}
+
+async function ungroup_tabs_programmatically(tab_ids) {
+    const ids = Array.isArray(tab_ids) ? tab_ids : [tab_ids];
+    for (const id of ids) {
+        programmatic_tab_group_moves.add(id);
+    }
+    try {
+        await chrome.tabs.ungroup(tab_ids);
+    } finally {
+        setTimeout(() => {
+            for (const id of ids) {
+                programmatic_tab_group_moves.delete(id);
+            }
+        }, 150);
+    }
+}
 
 async function update_tab_group_programmatically(group_id, props) {
     programmatic_group_updates.add(group_id);
@@ -991,12 +1054,13 @@ async function auto_group_main_window(tries = 0) {
             return;
         }
         const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
-        const [tabs, existing_groups, auto_groups, custom_names, custom_colors] = await Promise.all([
+        const [tabs, existing_groups, auto_groups, custom_names, custom_colors, url_overrides] = await Promise.all([
             chrome.tabs.query({ windowId: main_window_id }),
             chrome.tabGroups.query({ windowId: main_window_id }),
             get_auto_groups(),
             get_custom_group_names(),
-            get_custom_group_colors()
+            get_custom_group_colors(),
+            get_url_group_overrides()
         ]);
 
         const existing_group_by_id = new Map(existing_groups.map(g => [g.id, g]));
@@ -1054,15 +1118,66 @@ async function auto_group_main_window(tries = 0) {
             }
             const tab_key = get_domain_key(t.pendingUrl || t.url);
             if (tab_key !== owner_key) {
-                await chrome.tabs.ungroup(t.id);
+                await ungroup_tabs_programmatically(t.id);
                 t.groupId = none_id;
+            }
+        }
+
+        // Apply persistent URL -> task-group overrides before domain auto-grouping
+        const group_by_title = new Map();
+        for (const g of existing_groups) {
+            if (g.title && !group_by_title.has(g.title)) {
+                group_by_title.set(g.title, g);
+            }
+        }
+        const overridden_tab_ids = new Set();
+        for (const t of tabs) {
+            if (t.pinned || t.id === undefined || is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
+                continue;
+            }
+            const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
+            if (!norm_url || !(norm_url in url_overrides)) {
+                continue;
+            }
+            // Only apply if tab is currently ungrouped or in a tracked auto-group (don't fight another manual group)
+            const in_other_manual_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
+            if (in_other_manual_group) {
+                overridden_tab_ids.add(t.id);
+                continue;
+            }
+            const override = url_overrides[norm_url];
+            if (!override?.title) {
+                continue;
+            }
+            overridden_tab_ids.add(t.id);
+            let target_group = group_by_title.get(override.title);
+            if (target_group) {
+                if (t.groupId !== target_group.id) {
+                    await group_tabs_programmatically({ groupId: target_group.id, tabIds: t.id });
+                    t.groupId = target_group.id;
+                }
+            } else {
+                const new_group_id = await group_tabs_programmatically({
+                    createProperties: { windowId: main_window_id },
+                    tabIds: t.id
+                });
+                const update_props = { title: override.title };
+                if (override.color) {
+                    update_props.color = override.color;
+                }
+                await update_tab_group_programmatically(new_group_id, update_props);
+                const created = { id: new_group_id, title: override.title, color: override.color };
+                existing_group_by_id.set(new_group_id, created);
+                group_by_title.set(override.title, created);
+                t.groupId = new_group_id;
             }
         }
 
         // Collect eligible unpinned tabs (either ungrouped or in a tracked auto-group) by domain key
         const tabs_by_key = new Map();
         for (const t of tabs) {
-            if (t.pinned || t.id === undefined || is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
+            if (t.pinned || t.id === undefined || overridden_tab_ids.has(t.id) ||
+                is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
                 continue;
             }
             const in_user_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
@@ -1093,7 +1208,7 @@ async function auto_group_main_window(tries = 0) {
                     .filter(t => t.groupId !== entry.groupId)
                     .map(t => t.id);
                 if (ungrouped_ids.length > 0) {
-                    await chrome.tabs.group({ groupId: entry.groupId, tabIds: ungrouped_ids });
+                    await group_tabs_programmatically({ groupId: entry.groupId, tabIds: ungrouped_ids });
                 }
                 const current_group = existing_group_by_id.get(entry.groupId);
                 // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
@@ -1111,7 +1226,7 @@ async function auto_group_main_window(tries = 0) {
                 const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
                 const desired_color = custom_colors[key] || color_for_domain_key(key);
                 const tab_ids = domain_tabs.map(t => t.id);
-                const new_group_id = await chrome.tabs.group({
+                const new_group_id = await group_tabs_programmatically({
                     createProperties: { windowId: main_window_id },
                     tabIds: tab_ids
                 });
@@ -1277,8 +1392,57 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     collapse_inactive_marked_groups(activeInfo.windowId, activeInfo.tabId);
 });
 
+// Remember when the user manually moves a specific URL into a task-based group,
+// or forget that override when they move it back into its default auto-group or ungroup it.
+async function handle_manual_tab_group_change(tab, new_group_id) {
+    if (!chrome.tabGroups || await is_mobile() || !tab || tab.pinned) {
+        return;
+    }
+    try {
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
+        if (main_window_id === undefined || tab.windowId !== main_window_id) {
+            return;
+        }
+        const norm_url = normalize_url_for_override(tab.pendingUrl || tab.url);
+        if (!norm_url) {
+            return;
+        }
+        const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+        const [auto_groups, url_overrides] = await Promise.all([
+            get_auto_groups(),
+            get_url_group_overrides()
+        ]);
+        const domain_key = get_domain_key(tab.pendingUrl || tab.url);
+        const default_auto_group_id = domain_key ? auto_groups[domain_key]?.groupId : undefined;
+
+        if (new_group_id === none_id || new_group_id === default_auto_group_id) {
+            // Moved back to default domain group or ungrouped -> forget any task-group override
+            if (norm_url in url_overrides) {
+                delete url_overrides[norm_url];
+                await chrome.storage.local.set({ url_group_overrides: url_overrides });
+            }
+            return;
+        }
+
+        // Moved into a different (task-based or other) group
+        const group = await chrome.tabGroups.get(new_group_id);
+        const title = (group.title || "").trim();
+        if (!title) {
+            // Brand-new group whose name hasn't been typed yet; record its tabs once named
+            pending_new_task_groups.add(new_group_id);
+            return;
+        }
+        url_overrides[norm_url] = { title, color: group.color };
+        await chrome.storage.local.set({ url_group_overrides: url_overrides });
+    } catch (e) {
+        log(`unable to record manual tab group change: ${e}`);
+    }
+}
+
 // Remember user-edited group names and colors permanently per domain.
 // Clearing an auto-group's name resets both its custom name and custom color to the auto-generated defaults.
+// Also captures URL overrides when a newly created task group is given its first name,
+// and keeps existing URL overrides in sync if a task group is renamed or recolored.
 if (chrome.tabGroups) {
     chrome.tabGroups.onUpdated.addListener(async (group) => {
         if (programmatic_group_updates.has(group.id)) {
@@ -1286,8 +1450,10 @@ if (chrome.tabGroups) {
         }
         try {
             const auto_groups = await get_auto_groups();
+            let is_auto_group = false;
             for (const [key, entry] of Object.entries(auto_groups)) {
                 if (entry.groupId === group.id) {
+                    is_auto_group = true;
                     let entry_changed = false;
                     let reset_triggered = false;
                     if (group.title !== entry.lastAutoTitle) {
@@ -1335,6 +1501,35 @@ if (chrome.tabGroups) {
                     break;
                 }
             }
+
+            if (!is_auto_group) {
+                const title = (group.title || "").trim();
+                if (title) {
+                    const tabs_in_group = await chrome.tabs.query({ windowId: group.windowId, groupId: group.id });
+                    const url_overrides = await get_url_group_overrides();
+                    let overrides_changed = false;
+                    const is_pending_new = pending_new_task_groups.has(group.id);
+                    for (const t of tabs_in_group) {
+                        const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
+                        if (!norm_url) {
+                            continue;
+                        }
+                        if (is_pending_new || norm_url in url_overrides) {
+                            const prev = url_overrides[norm_url];
+                            if (!prev || prev.title !== title || prev.color !== group.color) {
+                                url_overrides[norm_url] = { title, color: group.color };
+                                overrides_changed = true;
+                            }
+                        }
+                    }
+                    if (is_pending_new) {
+                        pending_new_task_groups.delete(group.id);
+                    }
+                    if (overrides_changed) {
+                        await chrome.storage.local.set({ url_group_overrides: url_overrides });
+                    }
+                }
+            }
         } catch (e) {
             log(`unable to handle tabGroups.onUpdated: ${e}`);
         }
@@ -1342,6 +1537,7 @@ if (chrome.tabGroups) {
 
     chrome.tabGroups.onRemoved.addListener(async (group) => {
         try {
+            pending_new_task_groups.delete(group.id);
             const auto_groups = await get_auto_groups();
             let changed = false;
             for (const [key, entry] of Object.entries(auto_groups)) {
@@ -1364,6 +1560,9 @@ chrome.tabs.onUpdated.addListener(
         if (changeInfo.pinned === false && (is_main_indicator_tab(tab) || is_exempt_indicator_tab(tab))) {
             keep_indicator_tab_first(tab.windowId);
             return;
+        }
+        if (changeInfo.groupId !== undefined && !programmatic_tab_group_moves.has(tabId)) {
+            handle_manual_tab_group_change(tab, changeInfo.groupId);
         }
         if (changeInfo.url && is_internal_browser_url(changeInfo.url)) {
             dedupe_internal_tab(tab);
