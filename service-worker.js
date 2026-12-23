@@ -84,6 +84,73 @@ async function remove_dismissed_indicator_window_id(window_id) {
     }
 }
 
+async function get_indicator_tab_ids() {
+    const { indicator_tab_ids = {} } = await chrome.storage.local.get("indicator_tab_ids");
+    return indicator_tab_ids;
+}
+
+async function track_indicator_tab(tab_id, kind) {
+    if (tab_id === undefined) {
+        return;
+    }
+    const map = await get_indicator_tab_ids();
+    if (map[tab_id] !== kind) {
+        map[tab_id] = kind;
+        await chrome.storage.local.set({ indicator_tab_ids: map });
+    }
+}
+
+async function untrack_indicator_tab(tab_id) {
+    if (tab_id === undefined) {
+        return;
+    }
+    const map = await get_indicator_tab_ids();
+    if (tab_id in map) {
+        delete map[tab_id];
+        await chrome.storage.local.set({ indicator_tab_ids: map });
+    }
+}
+
+const restoring_indicator_tabs = new Set();
+
+// If a pinned indicator tab is navigated away to another URL (e.g. via address bar or bookmark),
+// open that URL in a new unpinned active tab and restore the indicator tab back to its internal page.
+async function guard_indicator_tab_navigation(tab_id, new_url, window_id) {
+    if (!new_url || restoring_indicator_tabs.has(tab_id) || await is_mobile()) {
+        return false;
+    }
+    try {
+        const map = await get_indicator_tab_ids();
+        const kind = map[tab_id];
+        if (!kind) {
+            return false;
+        }
+        const expected_url = kind === "main" ? MAIN_TAB_URL : EXEMPT_TAB_URL;
+        if (new_url === expected_url) {
+            return false;
+        }
+        restoring_indicator_tabs.add(tab_id);
+        try {
+            const is_newtab = /^[a-z][a-z0-9+.-]*:\/\/newtab\/?$/i.test(new_url);
+            if (is_newtab) {
+                await chrome.tabs.create({ windowId: window_id, active: true });
+            } else {
+                await chrome.tabs.create({ windowId: window_id, url: new_url, active: true });
+            }
+            await chrome.tabs.update(tab_id, { url: expected_url, pinned: true });
+            await keep_indicator_tab_first(window_id);
+        } finally {
+            setTimeout(() => {
+                restoring_indicator_tabs.delete(tab_id);
+            }, 250);
+        }
+        return true;
+    } catch (e) {
+        log(`unable to restore indicator tab ${tab_id}: ${e}`);
+        return false;
+    }
+}
+
 const creating_indicator_windows = new Set();
 
 async function ensure_exempt_indicator_tab(window_id, tries = 0) {
@@ -102,17 +169,23 @@ async function ensure_exempt_indicator_tab(window_id, tries = 0) {
             return;
         }
         const tabs = await chrome.tabs.query({ windowId: window_id });
-        if (tabs.length === 0 || tabs.some(is_exempt_indicator_tab)) {
+        const existing = tabs.find(is_exempt_indicator_tab);
+        if (tabs.length === 0) {
+            return;
+        }
+        if (existing) {
+            await track_indicator_tab(existing.id, "exempt");
             return;
         }
         log(`creating pinned exempt indicator tab in window ${window_id}`);
-        await chrome.tabs.create({
+        const created = await chrome.tabs.create({
             windowId: window_id,
             url: EXEMPT_TAB_URL,
             index: 0,
             pinned: true,
             active: false
         });
+        await track_indicator_tab(created?.id, "exempt");
     } catch (e) {
         log(`unable to create exempt indicator tab (try ${tries}): ${e}`);
         if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
@@ -627,15 +700,19 @@ async function ensure_main_indicator_tab(window_id, tries = 0) {
 
         for (const w of target_windows) {
             const tabs = await chrome.tabs.query({ windowId: w.id });
-            if (tabs.length > 0 && !tabs.some(is_main_indicator_tab)) {
+            const existing = tabs.find(is_main_indicator_tab);
+            if (existing) {
+                await track_indicator_tab(existing.id, "main");
+            } else if (tabs.length > 0) {
                 log(`creating pinned main indicator tab in window ${w.id}`);
-                await chrome.tabs.create({
+                const created = await chrome.tabs.create({
                     windowId: w.id,
                     url: MAIN_TAB_URL,
                     index: 0,
                     pinned: true,
                     active: false
                 });
+                await track_indicator_tab(created?.id, "main");
             }
         }
     } catch (e) {
@@ -1556,7 +1633,13 @@ if (chrome.tabGroups) {
 }
 
 chrome.tabs.onUpdated.addListener(
-    (tabId, changeInfo, tab) => {
+    async (tabId, changeInfo, tab) => {
+        if (changeInfo.url) {
+            const redirected = await guard_indicator_tab_navigation(tabId, changeInfo.url, tab.windowId);
+            if (redirected) {
+                return;
+            }
+        }
         if (changeInfo.pinned === false && (is_main_indicator_tab(tab) || is_exempt_indicator_tab(tab))) {
             keep_indicator_tab_first(tab.windowId);
             return;
@@ -1631,6 +1714,7 @@ chrome.tabs.onAttached.addListener(
 chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
         log("tabs.onRemoved");
+        await untrack_indicator_tab(tabId);
         if (removeInfo.isWindowClosing || await is_mobile()) {
             return;
         }
@@ -1673,16 +1757,24 @@ async function reconcile_windows(is_fresh_startup = false) {
             : (await get_dismissed_indicator_window_ids()).filter(id => open_normal_ids.has(id));
 
         // Detect any restored exempt windows via their pinned exempt.html indicator tab
+        // and rebuild the live indicator_tab_ids map from currently open indicator tabs
         const exempt_window_ids = [...stored_exempt];
+        const indicator_tab_ids = {};
         let detected_main_id;
         for (const w of normal_windows) {
             const tabs = w.tabs || [];
-            if (tabs.some(is_exempt_indicator_tab)) {
+            const exempt_tab = tabs.find(is_exempt_indicator_tab);
+            const main_tab = tabs.find(is_main_indicator_tab);
+            if (exempt_tab) {
+                indicator_tab_ids[exempt_tab.id] = "exempt";
                 if (!exempt_window_ids.includes(w.id)) {
                     exempt_window_ids.push(w.id);
                 }
-            } else if (detected_main_id === undefined && tabs.some(is_main_indicator_tab)) {
-                detected_main_id = w.id;
+            } else if (main_tab) {
+                indicator_tab_ids[main_tab.id] = "main";
+                if (detected_main_id === undefined) {
+                    detected_main_id = w.id;
+                }
             }
         }
 
@@ -1701,7 +1793,8 @@ async function reconcile_windows(is_fresh_startup = false) {
 
         const updates = {
             exempt_window_ids,
-            dismissed_indicator_window_ids: dismissed_ids
+            dismissed_indicator_window_ids: dismissed_ids,
+            indicator_tab_ids
         };
         if (is_fresh_startup) {
             updates.auto_groups = {};
