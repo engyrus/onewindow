@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "OneWindow",
   "author": "engyrus@gmail.com",
-  "description": "One window to rule them all. A window/tab manager with Opinions.",
+  "description": "An opinionated window/tab management paradigm revolving around a 'sovereign' window. One window to rule them all!",
   "version": "2.0.0",
   "icons": {
     "16": "icons/icon16.png",
