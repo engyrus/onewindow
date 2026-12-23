@@ -24,7 +24,7 @@ const GROUP_COLOR_HEX = {
 
 async function updateMergeButtonState() {
     try {
-        const normalWindows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        const normalWindows = (await chrome.windows.getAll()).filter(w => w.type === "normal" && !w.incognito);
         mergeAllBtn.disabled = normalWindows.length <= 1;
     } catch {
         // ignore

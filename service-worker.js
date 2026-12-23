@@ -14,6 +14,24 @@ function log(msg) {
   // console.log(msg);
 }
 
+const DRAG_LOCK_RE = /dragging|cannot be edited/i;
+
+// Retry an async Chrome tab/window edit while Chrome rejects it due to an active tab drag
+async function retry_on_drag_lock(fn, label, max_tries = 50) {
+    for (let tries = 0; tries <= max_tries; tries++) {
+        try {
+            return await fn();
+        } catch (e) {
+            log(`${label} (try ${tries}): ${e}`);
+            if (tries < max_tries && DRAG_LOCK_RE.test(String(e))) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                continue;
+            }
+            return undefined;
+        }
+    }
+}
+
 // Detect mobile Android browsers (e.g. Kiwi) via Chromium's platform API.
 // On mobile, OneWindow only keeps tabs in a single window (no desktop indicator tabs,
 // context menus, or exempt-window tear-off).
@@ -40,6 +58,10 @@ function is_main_indicator_tab(tab) {
 
 function is_exempt_indicator_tab(tab) {
     return tab.url === EXEMPT_TAB_URL || tab.pendingUrl === EXEMPT_TAB_URL;
+}
+
+function is_any_indicator_tab(tab) {
+    return is_main_indicator_tab(tab) || is_exempt_indicator_tab(tab);
 }
 
 async function get_exempt_window_ids() {
@@ -153,51 +175,42 @@ async function guard_indicator_tab_navigation(tab_id, new_url, window_id) {
 
 const creating_indicator_windows = new Set();
 
-async function ensure_exempt_indicator_tab(window_id, tries = 0) {
-    if (tries === 0 && creating_indicator_windows.has(window_id)) {
+async function ensure_exempt_indicator_tab(window_id) {
+    if (creating_indicator_windows.has(window_id)) {
         return;
     }
     creating_indicator_windows.add(window_id);
-    let retrying = false;
     try {
-        if (await is_mobile()) {
-            return;
-        }
-        const exempt_window_ids = await get_exempt_window_ids();
-        const dismissed_ids = await get_dismissed_indicator_window_ids();
-        if (!exempt_window_ids.includes(window_id) || dismissed_ids.includes(window_id)) {
-            return;
-        }
-        const tabs = await chrome.tabs.query({ windowId: window_id });
-        const existing = tabs.find(is_exempt_indicator_tab);
-        if (tabs.length === 0) {
-            return;
-        }
-        if (existing) {
-            await track_indicator_tab(existing.id, "exempt");
-            return;
-        }
-        log(`creating pinned exempt indicator tab in window ${window_id}`);
-        const created = await chrome.tabs.create({
-            windowId: window_id,
-            url: EXEMPT_TAB_URL,
-            index: 0,
-            pinned: true,
-            active: false
-        });
-        await track_indicator_tab(created?.id, "exempt");
-    } catch (e) {
-        log(`unable to create exempt indicator tab (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                ensure_exempt_indicator_tab(window_id, tries + 1);
-            }, 100);
-        }
+        await retry_on_drag_lock(async () => {
+            if (await is_mobile()) {
+                return;
+            }
+            const exempt_window_ids = await get_exempt_window_ids();
+            const dismissed_ids = await get_dismissed_indicator_window_ids();
+            if (!exempt_window_ids.includes(window_id) || dismissed_ids.includes(window_id)) {
+                return;
+            }
+            const tabs = await chrome.tabs.query({ windowId: window_id });
+            const existing = tabs.find(is_exempt_indicator_tab);
+            if (tabs.length === 0) {
+                return;
+            }
+            if (existing) {
+                await track_indicator_tab(existing.id, "exempt");
+                return;
+            }
+            log(`creating pinned exempt indicator tab in window ${window_id}`);
+            const created = await chrome.tabs.create({
+                windowId: window_id,
+                url: EXEMPT_TAB_URL,
+                index: 0,
+                pinned: true,
+                active: false
+            });
+            await track_indicator_tab(created?.id, "exempt");
+        }, `unable to create exempt indicator tab in window ${window_id}`);
     } finally {
-        if (!retrying) {
-            creating_indicator_windows.delete(window_id);
-        }
+        creating_indicator_windows.delete(window_id);
     }
 }
 
@@ -229,25 +242,21 @@ async function remove_exempt_indicator_tabs(window_id, close_if_only_tab = false
     }
 }
 
-async function close_if_only_indicator_tab(window_id, tries = 0) {
-    try {
+async function close_if_only_indicator_tab(window_id) {
+    await retry_on_drag_lock(async () => {
         const tabs = await chrome.tabs.query({ windowId: window_id });
         if (tabs.length === 1 && is_exempt_indicator_tab(tabs[0])) {
-            log(`only exempt indicator tab remains in window ${window_id}, closing window`);
+            log(`only indicator tab remains in window ${window_id}, closing window`);
             await chrome.windows.remove(window_id);
         }
-    } catch (e) {
-        log(`unable to close empty exempt window (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            setTimeout(() => {
-                close_if_only_indicator_tab(window_id, tries + 1);
-            }, 100);
-        }
-    }
+    }, `unable to close empty window ${window_id}`);
 }
 
 // Open a URL (or a fresh New Tab page if url is omitted) in a new window exempt from OneWindow
 async function open_in_separate_window(url) {
+    if (await is_mobile()) {
+        return;
+    }
     try {
         // Start on about:blank (ignored by gather_tabs) so tabs.onCreated cannot yank it
         // before win.id is persisted to exempt_window_ids in chrome.storage.local.
@@ -308,8 +317,14 @@ async function capture_tab_groups(window_id, moving_tabs) {
     return entries;
 }
 
+function base_group_title(title) {
+    return (title || "").trim().replace(/-+$/, "").trim();
+}
+
 // Recreate or merge tab groups in main_window_id after moving tabs into it.
-// Matches existing groups by exact non-empty title; main window's group color wins.
+// Matches existing groups by exact non-empty title first, then by base title (ignoring trailing "-").
+// Main window's group title (including "-") and color win. Uses programmatic helpers so merging
+// never records false url_group_overrides.
 async function restore_tab_groups(main_window_id, group_entries) {
     if (!chrome.tabGroups || group_entries.length === 0) {
         return;
@@ -317,19 +332,29 @@ async function restore_tab_groups(main_window_id, group_entries) {
     try {
         const main_groups = await chrome.tabGroups.query({ windowId: main_window_id });
         const main_group_by_title = new Map();
+        const main_group_by_base = new Map();
         for (const g of main_groups) {
-            if (g.title && !main_group_by_title.has(g.title)) {
-                main_group_by_title.set(g.title, g.id);
+            if (g.title) {
+                if (!main_group_by_title.has(g.title)) {
+                    main_group_by_title.set(g.title, g.id);
+                }
+                const base = base_group_title(g.title);
+                if (base && !main_group_by_base.has(base)) {
+                    main_group_by_base.set(base, g.id);
+                }
             }
         }
         for (const entry of group_entries) {
-            const existing_group_id = entry.title ? main_group_by_title.get(entry.title) : undefined;
+            const entry_base = base_group_title(entry.title);
+            const existing_group_id = entry.title
+                ? (main_group_by_title.get(entry.title) ?? (entry_base ? main_group_by_base.get(entry_base) : undefined))
+                : undefined;
             if (existing_group_id !== undefined) {
                 // Move to end of window first so chrome.tabs.group appends them to the end of the existing group
                 await chrome.tabs.move(entry.tab_ids, { windowId: main_window_id, index: -1 });
-                await chrome.tabs.group({ groupId: existing_group_id, tabIds: entry.tab_ids });
+                await group_tabs_programmatically({ groupId: existing_group_id, tabIds: entry.tab_ids });
             } else {
-                const new_group_id = await chrome.tabs.group({
+                const new_group_id = await group_tabs_programmatically({
                     createProperties: { windowId: main_window_id },
                     tabIds: entry.tab_ids
                 });
@@ -341,10 +366,13 @@ async function restore_tab_groups(main_window_id, group_entries) {
                     update_props.color = entry.color;
                 }
                 if (Object.keys(update_props).length > 0) {
-                    await chrome.tabGroups.update(new_group_id, update_props);
+                    await update_tab_group_programmatically(new_group_id, update_props);
                 }
                 if (entry.title) {
                     main_group_by_title.set(entry.title, new_group_id);
+                    if (entry_base && !main_group_by_base.has(entry_base)) {
+                        main_group_by_base.set(entry_base, new_group_id);
+                    }
                 }
             }
         }
@@ -359,7 +387,7 @@ async function merge_single_window(window_id) {
         await remove_exempt_window_id(window_id);
         await remove_dismissed_indicator_window_id(window_id);
         const exempt_window_ids = await get_exempt_window_ids();
-        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal" && !w.incognito);
         let { main_window_id } = await chrome.storage.local.get("main_window_id");
         if (main_window_id === undefined ||
             main_window_id === window_id ||
@@ -404,17 +432,128 @@ async function merge_single_window(window_id) {
     }
 }
 
+// Convert an Incognito window into a regular Satellite Window by reopening its current tab URLs
+// (preserving pinned state, active tab, tab groups, and window bounds) and closing the Incognito window.
+async function convert_incognito_to_satellite(window_id) {
+    if (await is_mobile()) {
+        return;
+    }
+    try {
+        const inc_win = await chrome.windows.get(window_id, { populate: true });
+        if (!inc_win || inc_win.type !== "normal" || !inc_win.incognito) {
+            return;
+        }
+        const real_tabs = (inc_win.tabs || []).filter(t => !is_any_indicator_tab(t));
+        const none_id = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
+        const group_by_id = new Map();
+        if (chrome.tabGroups) {
+            try {
+                const groups = await chrome.tabGroups.query({ windowId: window_id });
+                for (const g of groups) {
+                    group_by_id.set(g.id, g);
+                }
+            } catch {
+                // ignore
+            }
+        }
+
+        const create_opts = {
+            url: "about:blank",
+            type: "normal",
+            incognito: false,
+            focused: true
+        };
+        if (inc_win.state === "maximized" || inc_win.state === "minimized" || inc_win.state === "fullscreen") {
+            create_opts.state = inc_win.state;
+        } else {
+            if (typeof inc_win.left === "number") create_opts.left = inc_win.left;
+            if (typeof inc_win.top === "number") create_opts.top = inc_win.top;
+            if (typeof inc_win.width === "number") create_opts.width = inc_win.width;
+            if (typeof inc_win.height === "number") create_opts.height = inc_win.height;
+        }
+
+        const new_win = await chrome.windows.create(create_opts);
+        await add_exempt_window_id(new_win.id);
+        const blank_tab_id = new_win.tabs?.[0]?.id;
+
+        const group_buckets = new Map();
+        let created_count = 0;
+        for (const t of real_tabs) {
+            const url = t.pendingUrl || t.url || "";
+            const is_newtab = !url || /^[a-z][a-z0-9+.-]*:\/\/newtab\/?$/i.test(url);
+            const tab_opts = {
+                windowId: new_win.id,
+                pinned: Boolean(t.pinned),
+                active: Boolean(t.active)
+            };
+            if (!is_newtab) {
+                tab_opts.url = url;
+            }
+            try {
+                const created_tab = await chrome.tabs.create(tab_opts);
+                created_count++;
+                if (created_tab?.id !== undefined && !t.pinned && t.groupId !== undefined && t.groupId !== none_id) {
+                    const g = group_by_id.get(t.groupId);
+                    if (g) {
+                        const key = String(t.groupId);
+                        if (!group_buckets.has(key)) {
+                            group_buckets.set(key, {
+                                title: g.title || "",
+                                color: g.color,
+                                collapsed: Boolean(g.collapsed),
+                                tab_ids: []
+                            });
+                        }
+                        group_buckets.get(key).tab_ids.push(created_tab.id);
+                    }
+                }
+            } catch (e) {
+                log(`unable to copy incognito tab ${url}: ${e}`);
+            }
+        }
+
+        if (created_count === 0) {
+            await chrome.tabs.create({ windowId: new_win.id, active: true });
+        }
+        if (blank_tab_id !== undefined) {
+            await remove_tab_with_retry(blank_tab_id);
+        }
+
+        if (chrome.tabGroups && group_buckets.size > 0) {
+            for (const bucket of group_buckets.values()) {
+                try {
+                    const new_group_id = await group_tabs_programmatically({
+                        createProperties: { windowId: new_win.id },
+                        tabIds: bucket.tab_ids
+                    });
+                    const update_props = { collapsed: bucket.collapsed };
+                    if (bucket.title) update_props.title = bucket.title;
+                    if (bucket.color) update_props.color = bucket.color;
+                    await update_tab_group_programmatically(new_group_id, update_props);
+                } catch (e) {
+                    log(`unable to restore tab group in converted window ${new_win.id}: ${e}`);
+                }
+            }
+        }
+
+        await ensure_exempt_indicator_tab(new_win.id);
+        await chrome.windows.remove(window_id);
+    } catch (e) {
+        log(`unable to convert incognito window ${window_id}: ${e}`);
+    }
+}
+
 // Clear all exempt windows and gather all normal windows back into the main window
 async function merge_all_windows() {
     try {
         await chrome.storage.local.remove(["exempt_window_ids", "dismissed_indicator_window_ids"]);
         let { main_window_id } = await chrome.storage.local.get("main_window_id");
-        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal");
+        const normal_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal" && !w.incognito);
         if (main_window_id === undefined || !normal_windows.some(w => w.id === main_window_id)) {
             let fallback_id;
             try {
                 const focused = await chrome.windows.getLastFocused();
-                if (focused && focused.type === "normal") {
+                if (focused && focused.type === "normal" && !focused.incognito) {
                     fallback_id = focused.id;
                 }
             } catch {
@@ -423,7 +562,7 @@ async function merge_all_windows() {
             main_window_id = fallback_id ?? normal_windows[0]?.id;
         }
         if (main_window_id !== undefined) {
-            await gather_tabs(main_window_id, 0);
+            await gather_tabs(main_window_id, 0, undefined, true);
             await remove_exempt_indicator_tabs(undefined, true);
             await ensure_main_indicator_tab(main_window_id);
             await chrome.windows.update(main_window_id, { focused: true });
@@ -534,6 +673,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                         await remove_tab_with_retry(tab_id);
                     }
                     break;
+                case "convert-incognito-to-satellite": {
+                    const target_win_id = message.windowId ?? window_id;
+                    if (target_win_id !== undefined) {
+                        await convert_incognito_to_satellite(target_win_id);
+                    }
+                    break;
+                }
                 case "set-group-autocollapse":
                     if (message.groupId !== undefined) {
                         await set_group_autocollapse(message.groupId, Boolean(message.enabled));
@@ -550,10 +696,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 // gather tabs to the main window. if no main window is established, use window ID passed in
-async function gather_tabs(a_window_id, tries, post_func) {
+async function gather_tabs(a_window_id, tries, post_func, include_all_tabs = false) {
     tries = tries || 0;
     log(`gather tabs given window ${a_window_id}`);
-    let windows = await chrome.windows.getAll();
+    let windows = (await chrome.windows.getAll()).filter(w => !w.incognito);
     const exempt_window_ids = await get_exempt_window_ids();
     let { main_window_id } = await chrome.storage.local.get("main_window_id");
     if (main_window_id !== undefined &&
@@ -581,7 +727,9 @@ async function gather_tabs(a_window_id, tries, post_func) {
             log(`looking at window ${w.id}`);
             if (w.id !== main_window_id && w.type === "normal" && !exempt_window_ids.includes(w.id)) {
                 let matching_tabs = (await chrome.tabs.query({windowId: w.id})).filter(
-                    t => t.id !== undefined && protocols.test(t.pendingUrl || t.url));
+                    t => t.id !== undefined && !is_any_indicator_tab(t) &&
+                        (include_all_tabs || protocols.test(t.pendingUrl || t.url))
+                );
                 let w_tabs = matching_tabs.map(t => t.id);
                 let pinned_tab_ids = matching_tabs.filter(t => t.pinned).map(t => t.id);
                 let group_entries = await capture_tab_groups(w.id, matching_tabs);
@@ -593,7 +741,7 @@ async function gather_tabs(a_window_id, tries, post_func) {
                         log(`unable to gather tabs, will try again in 100ms; try ${tries}`);
                         if (tries < 5) {
                             setTimeout(() => {
-                                gather_tabs(main_window_id, tries + 1, post_func);
+                                gather_tabs(main_window_id, tries + 1, post_func, include_all_tabs);
                             }, 100);
                         }
                         return;
@@ -617,23 +765,307 @@ async function gather_tabs(a_window_id, tries, post_func) {
     }
 }
 
-// When a window is closed, invalidate main_window_id or remove from exempt list as needed
+// Gather any extra Incognito normal windows into a single primary Incognito window.
+// Tracks incognito_window_id in chrome.storage.session only (never persisted to disk).
+async function gather_incognito_tabs(a_window_id, post_func) {
+    try {
+        const inc_windows = (await chrome.windows.getAll()).filter(w => w.type === "normal" && w.incognito);
+        if (inc_windows.length === 0) {
+            await chrome.storage.session.remove("incognito_window_id");
+            return;
+        }
+        let { incognito_window_id } = await chrome.storage.session.get("incognito_window_id");
+        if (incognito_window_id === undefined || !inc_windows.some(w => w.id === incognito_window_id)) {
+            const existing_other = inc_windows.find(w => w.id !== a_window_id);
+            incognito_window_id = (existing_other || inc_windows[0]).id;
+            await chrome.storage.session.set({ incognito_window_id });
+        }
+        let protocols = /^(https?|chrome|file):/;
+        for (const w of inc_windows) {
+            if (w.id === incognito_window_id) {
+                continue;
+            }
+            const matching_tabs = (await chrome.tabs.query({ windowId: w.id })).filter(
+                t => t.id !== undefined && protocols.test(t.pendingUrl || t.url)
+            );
+            const tab_ids = matching_tabs.map(t => t.id);
+            const pinned_ids = matching_tabs.filter(t => t.pinned).map(t => t.id);
+            const group_entries = await capture_tab_groups(w.id, matching_tabs);
+            if (tab_ids.length > 0) {
+                await retry_on_drag_lock(
+                    () => chrome.tabs.move(tab_ids, { index: -1, windowId: incognito_window_id }),
+                    `unable to gather incognito tabs from window ${w.id}`,
+                    5
+                );
+                for (const id of pinned_ids) {
+                    try {
+                        await chrome.tabs.update(id, { pinned: true });
+                    } catch {
+                        // ignore
+                    }
+                }
+                await restore_tab_groups(incognito_window_id, group_entries);
+                if (post_func) {
+                    await post_func(incognito_window_id);
+                }
+            }
+        }
+    } catch (e) {
+        log(`unable to gather incognito tabs: ${e}`);
+    }
+}
+
+// Snapshot all open Satellite Windows (tabs, pinned state, tab groups, bounds) and close them
+// when the Main Window closes, so they can be restored on next browser launch / new Main Window.
+async function snapshot_and_close_satellite_windows() {
+    if (await is_mobile()) {
+        return;
+    }
+    try {
+        const exempt_window_ids = await get_exempt_window_ids();
+        if (exempt_window_ids.length === 0) {
+            return;
+        }
+        const dismissed_ids = await get_dismissed_indicator_window_ids();
+        const all_windows = await chrome.windows.getAll({ populate: true });
+        const win_by_id = new Map(all_windows.map(w => [w.id, w]));
+        const none_id = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
+
+        const snapshots = [];
+        const ids_to_close = [];
+
+        for (const wid of exempt_window_ids) {
+            const w = win_by_id.get(wid);
+            if (!w || w.type !== "normal" || w.incognito) {
+                continue;
+            }
+            const real_tabs = (w.tabs || []).filter(
+                t => !is_exempt_indicator_tab(t) && !is_main_indicator_tab(t)
+            );
+            if (real_tabs.length === 0) {
+                ids_to_close.push(wid);
+                continue;
+            }
+            const group_by_id = new Map();
+            if (chrome.tabGroups) {
+                try {
+                    const groups = await chrome.tabGroups.query({ windowId: wid });
+                    for (const g of groups) {
+                        group_by_id.set(g.id, g);
+                    }
+                } catch {
+                    // ignore
+                }
+            }
+            snapshots.push({
+                state: w.state || "normal",
+                left: w.left,
+                top: w.top,
+                width: w.width,
+                height: w.height,
+                dismissedIndicator: dismissed_ids.includes(wid),
+                tabs: real_tabs.map(t => {
+                    const g = (t.groupId !== undefined && t.groupId !== none_id)
+                        ? group_by_id.get(t.groupId)
+                        : null;
+                    return {
+                        url: t.pendingUrl || t.url || "",
+                        pinned: Boolean(t.pinned),
+                        active: Boolean(t.active),
+                        groupKey: g ? String(t.groupId) : null,
+                        groupTitle: g ? (g.title || "") : null,
+                        groupColor: g ? g.color : null,
+                        groupCollapsed: g ? Boolean(g.collapsed) : false
+                    };
+                })
+            });
+            ids_to_close.push(wid);
+        }
+
+        if (snapshots.length > 0) {
+            await chrome.storage.local.set({ saved_satellite_windows: snapshots });
+        }
+        await chrome.storage.local.remove(["exempt_window_ids", "dismissed_indicator_window_ids"]);
+
+        for (const wid of ids_to_close) {
+            try {
+                await chrome.windows.remove(wid);
+            } catch (e) {
+                log(`unable to close satellite window ${wid}: ${e}`);
+            }
+        }
+    } catch (e) {
+        log(`unable to snapshot and close satellite windows: ${e}`);
+    }
+}
+
+let restoring_satellites = false;
+
+async function restore_saved_satellite_windows() {
+    if (restoring_satellites || await is_mobile()) {
+        return;
+    }
+    restoring_satellites = true;
+    try {
+        const { saved_satellite_windows = [] } = await chrome.storage.local.get("saved_satellite_windows");
+        if (saved_satellite_windows.length === 0) {
+            return;
+        }
+        await chrome.storage.local.remove("saved_satellite_windows");
+
+        for (const snap of saved_satellite_windows) {
+            if (!snap.tabs || snap.tabs.length === 0) {
+                continue;
+            }
+            try {
+                const create_opts = {
+                    url: "about:blank",
+                    type: "normal",
+                    focused: false
+                };
+                if (snap.state === "maximized" || snap.state === "minimized" || snap.state === "fullscreen") {
+                    create_opts.state = snap.state;
+                } else {
+                    if (typeof snap.left === "number") create_opts.left = snap.left;
+                    if (typeof snap.top === "number") create_opts.top = snap.top;
+                    if (typeof snap.width === "number") create_opts.width = snap.width;
+                    if (typeof snap.height === "number") create_opts.height = snap.height;
+                }
+                const win = await chrome.windows.create(create_opts);
+                await add_exempt_window_id(win.id);
+                if (snap.dismissedIndicator) {
+                    await add_dismissed_indicator_window_id(win.id);
+                }
+                const blank_tab_id = win.tabs?.[0]?.id;
+
+                const group_buckets = new Map();
+                let created_count = 0;
+                for (const t of snap.tabs) {
+                    const is_newtab = !t.url || /^[a-z][a-z0-9+.-]*:\/\/newtab\/?$/i.test(t.url);
+                    const tab_opts = {
+                        windowId: win.id,
+                        pinned: Boolean(t.pinned),
+                        active: Boolean(t.active)
+                    };
+                    if (!is_newtab) {
+                        tab_opts.url = t.url;
+                    }
+                    try {
+                        const created_tab = await chrome.tabs.create(tab_opts);
+                        created_count++;
+                        if (created_tab?.id !== undefined && t.groupKey && !t.pinned) {
+                            if (!group_buckets.has(t.groupKey)) {
+                                group_buckets.set(t.groupKey, {
+                                    title: t.groupTitle || "",
+                                    color: t.groupColor,
+                                    collapsed: Boolean(t.groupCollapsed),
+                                    tab_ids: []
+                                });
+                            }
+                            group_buckets.get(t.groupKey).tab_ids.push(created_tab.id);
+                        }
+                    } catch (e) {
+                        log(`unable to restore tab ${t.url} in satellite window ${win.id}: ${e}`);
+                    }
+                }
+
+                if (created_count === 0) {
+                    await remove_exempt_window_id(win.id);
+                    await remove_dismissed_indicator_window_id(win.id);
+                    await chrome.windows.remove(win.id);
+                    continue;
+                }
+
+                if (blank_tab_id !== undefined) {
+                    await remove_tab_with_retry(blank_tab_id);
+                }
+
+                if (chrome.tabGroups && group_buckets.size > 0) {
+                    for (const bucket of group_buckets.values()) {
+                        try {
+                            const new_group_id = await group_tabs_programmatically({
+                                createProperties: { windowId: win.id },
+                                tabIds: bucket.tab_ids
+                            });
+                            const update_props = { collapsed: bucket.collapsed };
+                            if (bucket.title) update_props.title = bucket.title;
+                            if (bucket.color) update_props.color = bucket.color;
+                            await update_tab_group_programmatically(new_group_id, update_props);
+                        } catch (e) {
+                            log(`unable to restore tab group in satellite window ${win.id}: ${e}`);
+                        }
+                    }
+                }
+
+                await ensure_exempt_indicator_tab(win.id);
+            } catch (e) {
+                log(`unable to restore satellite window: ${e}`);
+            }
+        }
+    } catch (e) {
+        log(`unable to restore saved satellite windows: ${e}`);
+    } finally {
+        restoring_satellites = false;
+    }
+}
+
+// When a window is closed, invalidate main_window_id (and snapshot+close satellites) or remove from exempt/incognito state
 chrome.windows.onRemoved.addListener(
     async (this_window_id) => {
         log("windows.onRemoved");
         await remove_exempt_window_id(this_window_id);
         await remove_dismissed_indicator_window_id(this_window_id);
+        const { incognito_window_id } = await chrome.storage.session.get("incognito_window_id");
+        if (this_window_id === incognito_window_id) {
+            await chrome.storage.session.remove("incognito_window_id");
+        }
         const { main_window_id } = await chrome.storage.local.get("main_window_id");
         if (this_window_id === main_window_id) {
             await chrome.storage.local.remove("main_window_id");
+            await snapshot_and_close_satellite_windows();
         }
     }
 );
 
-// When new tab is opened, gather it and all other tabs to main window
+// When a new regular Main Window opens after a prior Main Window close (e.g. macOS Dock click),
+// restore any saved satellite windows alongside it
+chrome.windows.onCreated.addListener(
+    async (win) => {
+        if (win.type !== "normal" || win.incognito || restoring_satellites || await is_mobile()) {
+            return;
+        }
+        try {
+            const { main_window_id, saved_satellite_windows = [] } =
+                await chrome.storage.local.get(["main_window_id", "saved_satellite_windows"]);
+            if (main_window_id === undefined && saved_satellite_windows.length > 0) {
+                await chrome.storage.local.set({ main_window_id: win.id });
+                await ensure_main_indicator_tab(win.id);
+                await restore_saved_satellite_windows();
+            }
+        } catch (e) {
+            log(`unable to handle windows.onCreated: ${e}`);
+        }
+    }
+);
+
+// When new tab is opened, gather it and all other tabs to main window (or primary Incognito window)
 chrome.tabs.onCreated.addListener(
     (this_tab) => {
         log("tabs.onCreated");
+        if (this_tab.incognito) {
+            setTimeout(async () => {
+                await gather_incognito_tabs(this_tab.windowId, async (inc_win_id) => {
+                    try {
+                        await chrome.windows.update(inc_win_id, { focused: true });
+                        await chrome.tabs.update(this_tab.id, { active: true });
+                    } catch {
+                        // ignore
+                    }
+                });
+                await dedupe_internal_tab(this_tab);
+            }, 1);
+            return;
+        }
         const this_window_id = this_tab.windowId;
         setTimeout(async () => {
             const exempt_window_ids = await get_exempt_window_ids();
@@ -659,153 +1091,118 @@ chrome.tabs.onCreated.addListener(
                     log(`unable to focus tab in main window: ${e}`);
                 }
             });
+            await ensure_main_indicator_tab();
             await dedupe_internal_tab(this_tab);
         }, 1);
     }
 );
 
-async function remove_tab_with_retry(tab_id, tries = 0) {
-    try {
-        await chrome.tabs.remove(tab_id);
-    } catch (e) {
-        log(`unable to remove tab (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            setTimeout(() => {
-                remove_tab_with_retry(tab_id, tries + 1);
-            }, 100);
-        }
-    }
+async function remove_tab_with_retry(tab_id) {
+    await retry_on_drag_lock(() => chrome.tabs.remove(tab_id), `unable to remove tab ${tab_id}`);
 }
 
 // Keep a pinned "Main Window" indicator tab at index 0 in the main window (desktop only)
 // so closing the last unpinned tab never closes the window
 let creating_main_indicator = false;
-async function ensure_main_indicator_tab(window_id, tries = 0) {
-    if (tries === 0 && creating_main_indicator) {
+async function ensure_main_indicator_tab(window_id) {
+    if (creating_main_indicator) {
         return;
     }
     creating_main_indicator = true;
-    let retrying = false;
     try {
-        if (await is_mobile()) {
-            return;
-        }
-        const exempt_window_ids = await get_exempt_window_ids();
-        const normal_windows = (await chrome.windows.getAll()).filter(
-            w => w.type === "normal" && !exempt_window_ids.includes(w.id)
-        );
-        const target_windows = (normal_windows.length === 1 && (window_id === undefined || normal_windows[0].id === window_id))
-            ? normal_windows
-            : [];
-
-        for (const w of target_windows) {
-            const tabs = await chrome.tabs.query({ windowId: w.id });
-            const existing = tabs.find(is_main_indicator_tab);
-            if (existing) {
-                await track_indicator_tab(existing.id, "main");
-            } else if (tabs.length > 0) {
-                log(`creating pinned main indicator tab in window ${w.id}`);
-                const created = await chrome.tabs.create({
-                    windowId: w.id,
-                    url: MAIN_TAB_URL,
-                    index: 0,
-                    pinned: true,
-                    active: false
-                });
-                await track_indicator_tab(created?.id, "main");
+        await retry_on_drag_lock(async () => {
+            if (await is_mobile()) {
+                return;
             }
-        }
-    } catch (e) {
-        log(`unable to create main indicator tab (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                ensure_main_indicator_tab(window_id, tries + 1);
-            }, 100);
-        }
+            const exempt_window_ids = await get_exempt_window_ids();
+            const normal_windows = (await chrome.windows.getAll()).filter(
+                w => w.type === "normal" && !w.incognito && !exempt_window_ids.includes(w.id)
+            );
+            const target_windows = (normal_windows.length === 1 && (window_id === undefined || normal_windows[0].id === window_id))
+                ? normal_windows
+                : [];
+
+            for (const w of target_windows) {
+                const tabs = await chrome.tabs.query({ windowId: w.id });
+                const existing = tabs.find(is_main_indicator_tab);
+                if (existing) {
+                    await track_indicator_tab(existing.id, "main");
+                } else if (tabs.length > 0) {
+                    log(`creating pinned main indicator tab in window ${w.id}`);
+                    const created = await chrome.tabs.create({
+                        windowId: w.id,
+                        url: MAIN_TAB_URL,
+                        index: 0,
+                        pinned: true,
+                        active: false
+                    });
+                    await track_indicator_tab(created?.id, "main");
+                }
+            }
+        }, "unable to create main indicator tab");
     } finally {
-        if (!retrying) {
-            creating_main_indicator = false;
-        }
+        creating_main_indicator = false;
     }
 }
 
 // When the last non-pinned tab in the main window is closed or detached (desktop only),
 // open a fresh New Tab to replace it (without specifying a URL so custom NTP extensions work)
 const creating_unpinned_windows = new Set();
-async function ensure_unpinned_tab(window_id, tries = 0) {
-    if (tries === 0 && creating_unpinned_windows.has(window_id)) {
+async function ensure_unpinned_tab(window_id) {
+    if (creating_unpinned_windows.has(window_id)) {
         return;
     }
     creating_unpinned_windows.add(window_id);
-    let retrying = false;
     try {
-        if (await is_mobile()) {
-            return;
-        }
-        const exempt_window_ids = await get_exempt_window_ids();
-        if (exempt_window_ids.includes(window_id)) {
-            return;
-        }
-        const win = await chrome.windows.get(window_id);
-        if (win.type !== "normal") {
-            return;
-        }
-        const tabs = await chrome.tabs.query({ windowId: window_id });
-        if (tabs.length > 0 && tabs.every(t => t.pinned)) {
-            log(`no unpinned tabs remain in window ${window_id}, opening a new tab`);
-            await chrome.tabs.create({
-                windowId: window_id,
-                active: true
-            });
-        }
-    } catch (e) {
-        log(`unable to open replacement new tab (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                ensure_unpinned_tab(window_id, tries + 1);
-            }, 100);
-        }
+        await retry_on_drag_lock(async () => {
+            if (await is_mobile()) {
+                return;
+            }
+            const exempt_window_ids = await get_exempt_window_ids();
+            if (exempt_window_ids.includes(window_id)) {
+                return;
+            }
+            const win = await chrome.windows.get(window_id);
+            if (win.type !== "normal" || win.incognito) {
+                return;
+            }
+            const tabs = await chrome.tabs.query({ windowId: window_id });
+            if (tabs.length > 0 && tabs.every(t => t.pinned)) {
+                log(`no unpinned tabs remain in window ${window_id}, opening a new tab`);
+                await chrome.tabs.create({
+                    windowId: window_id,
+                    active: true
+                });
+            }
+        }, `unable to open replacement new tab in window ${window_id}`);
     } finally {
-        if (!retrying) {
-            creating_unpinned_windows.delete(window_id);
-        }
+        creating_unpinned_windows.delete(window_id);
     }
 }
 
-// Keep any Main Window or Exempt Window indicator tab pinned at index 0
+// Keep any Main Window, Satellite Window, or Incognito Window indicator tab pinned at index 0
 const locking_indicator_windows = new Set();
-async function keep_indicator_tab_first(window_id, tries = 0) {
-    if (tries === 0 && locking_indicator_windows.has(window_id)) {
+async function keep_indicator_tab_first(window_id) {
+    if (locking_indicator_windows.has(window_id)) {
         return;
     }
     locking_indicator_windows.add(window_id);
-    let retrying = false;
     try {
-        const tabs = await chrome.tabs.query({ windowId: window_id });
-        const indicator = tabs.find(t => is_main_indicator_tab(t) || is_exempt_indicator_tab(t));
-        if (!indicator) {
-            return;
-        }
-        if (!indicator.pinned) {
-            await chrome.tabs.update(indicator.id, { pinned: true });
-        }
-        if (indicator.index !== 0) {
-            await chrome.tabs.move(indicator.id, { index: 0 });
-        }
-    } catch (e) {
-        log(`unable to keep indicator tab first (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                keep_indicator_tab_first(window_id, tries + 1);
-            }, 100);
-        }
+        await retry_on_drag_lock(async () => {
+            const tabs = await chrome.tabs.query({ windowId: window_id });
+            const indicator = tabs.find(is_any_indicator_tab);
+            if (!indicator) {
+                return;
+            }
+            if (!indicator.pinned) {
+                await chrome.tabs.update(indicator.id, { pinned: true });
+            }
+            if (indicator.index !== 0) {
+                await chrome.tabs.move(indicator.id, { index: 0 });
+            }
+        }, `unable to keep indicator tab first in window ${window_id}`);
     } finally {
-        if (!retrying) {
-            locking_indicator_windows.delete(window_id);
-        }
+        locking_indicator_windows.delete(window_id);
     }
 }
 
@@ -852,56 +1249,44 @@ const deduplicating_tabs = new Set();
 
 // If a tab opens/navigates to an internal browser page URL that's already open in the same window,
 // switch to and reload the existing tab, then close the duplicate tab.
-async function dedupe_internal_tab(tab, tries = 0) {
+async function dedupe_internal_tab(tab) {
     if (!tab || tab.id === undefined || await is_mobile()) {
         return;
     }
     const url = tab.pendingUrl || tab.url;
-    if (!is_internal_browser_url(url)) {
-        return;
-    }
-    if (tries === 0 && deduplicating_tabs.has(tab.id)) {
+    if (!is_internal_browser_url(url) || deduplicating_tabs.has(tab.id)) {
         return;
     }
     deduplicating_tabs.add(tab.id);
-    let retrying = false;
     let existing_id;
     try {
-        const current_tab = await chrome.tabs.get(tab.id);
-        const current_url = current_tab.pendingUrl || current_tab.url;
-        if (!is_internal_browser_url(current_url)) {
-            return;
-        }
-        const tabs = await chrome.tabs.query({ windowId: current_tab.windowId });
-        const existing = tabs.find(t =>
-            t.id !== undefined &&
-            t.id !== current_tab.id &&
-            !deduplicating_tabs.has(t.id) &&
-            (t.url === current_url || t.pendingUrl === current_url)
-        );
-        if (!existing) {
-            return;
-        }
-        existing_id = existing.id;
-        deduplicating_tabs.add(existing_id);
-
-        await chrome.tabs.update(existing_id, { active: true });
-        await chrome.tabs.reload(existing_id);
-        await remove_tab_with_retry(current_tab.id);
-    } catch (e) {
-        log(`unable to dedupe internal tab ${tab.id} (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                dedupe_internal_tab(tab, tries + 1);
-            }, 100);
-        }
-    } finally {
-        if (!retrying) {
-            deduplicating_tabs.delete(tab.id);
-            if (existing_id !== undefined) {
-                deduplicating_tabs.delete(existing_id);
+        await retry_on_drag_lock(async () => {
+            const current_tab = await chrome.tabs.get(tab.id);
+            const current_url = current_tab.pendingUrl || current_tab.url;
+            if (!is_internal_browser_url(current_url)) {
+                return;
             }
+            const tabs = await chrome.tabs.query({ windowId: current_tab.windowId });
+            const existing = tabs.find(t =>
+                t.id !== undefined &&
+                t.id !== current_tab.id &&
+                !deduplicating_tabs.has(t.id) &&
+                (t.url === current_url || t.pendingUrl === current_url)
+            );
+            if (!existing) {
+                return;
+            }
+            existing_id = existing.id;
+            deduplicating_tabs.add(existing_id);
+
+            await chrome.tabs.update(existing_id, { active: true });
+            await chrome.tabs.reload(existing_id);
+            await remove_tab_with_retry(current_tab.id);
+        }, `unable to dedupe internal tab ${tab.id}`);
+    } finally {
+        deduplicating_tabs.delete(tab.id);
+        if (existing_id !== undefined) {
+            deduplicating_tabs.delete(existing_id);
         }
     }
 }
@@ -1115,233 +1500,246 @@ function schedule_auto_group(delay = 150) {
     }, delay);
 }
 
-async function auto_group_main_window(tries = 0) {
+async function auto_group_main_window() {
     if (!chrome.tabGroups || await is_mobile()) {
         return;
     }
-    if (tries === 0 && auto_grouping_in_progress) {
+    if (auto_grouping_in_progress) {
         auto_group_pending = true;
         return;
     }
     auto_grouping_in_progress = true;
-    let retrying = false;
     try {
-        const { main_window_id } = await chrome.storage.local.get("main_window_id");
-        if (main_window_id === undefined) {
-            return;
-        }
-        const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
-        const [tabs, existing_groups, auto_groups, custom_names, custom_colors, url_overrides] = await Promise.all([
-            chrome.tabs.query({ windowId: main_window_id }),
-            chrome.tabGroups.query({ windowId: main_window_id }),
-            get_auto_groups(),
-            get_custom_group_names(),
-            get_custom_group_colors(),
-            get_url_group_overrides()
-        ]);
-
-        const existing_group_by_id = new Map(existing_groups.map(g => [g.id, g]));
-        let auto_groups_changed = false;
-
-        // Prune auto_groups entries whose group no longer exists in main_window_id
-        for (const [key, entry] of Object.entries(auto_groups)) {
-            if (!existing_group_by_id.has(entry.groupId)) {
-                delete auto_groups[key];
-                auto_groups_changed = true;
+        await retry_on_drag_lock(async () => {
+            const { main_window_id } = await chrome.storage.local.get("main_window_id");
+            if (main_window_id === undefined) {
+                return;
             }
-        }
+            const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+            const [tabs, existing_groups, auto_groups, custom_names, custom_colors, url_overrides] = await Promise.all([
+                chrome.tabs.query({ windowId: main_window_id }),
+                chrome.tabGroups.query({ windowId: main_window_id }),
+                get_auto_groups(),
+                get_custom_group_names(),
+                get_custom_group_colors(),
+                get_url_group_overrides()
+            ]);
 
-        // Adopt any restored groups in main_window_id whose tabs all share one domain key
-        // and whose title matches the domain's custom or inferred label
-        const tracked_group_ids = new Set(Object.values(auto_groups).map(e => e.groupId));
-        for (const g of existing_groups) {
-            if (tracked_group_ids.has(g.id)) {
-                continue;
+            const existing_group_by_id = new Map(existing_groups.map(g => [g.id, g]));
+            let auto_groups_changed = false;
+
+            // Prune auto_groups entries whose group no longer exists in main_window_id
+            for (const [key, entry] of Object.entries(auto_groups)) {
+                if (!existing_group_by_id.has(entry.groupId)) {
+                    delete auto_groups[key];
+                    auto_groups_changed = true;
+                }
             }
-            const g_tabs = tabs.filter(t => t.groupId === g.id && !t.pinned);
-            if (g_tabs.length < 1) {
-                continue;
-            }
-            const keys = new Set(g_tabs.map(t => get_domain_key(t.pendingUrl || t.url)));
-            if (keys.size === 1) {
-                const [only_key] = keys;
-                if (only_key && !auto_groups[only_key]) {
-                    const expected_custom = custom_names[only_key];
-                    const expected_inferred = infer_group_label(g_tabs, only_key);
-                    const expected_domain = domain_key_to_label(only_key);
-                    if (!g.title?.trim() || g.title === expected_custom || g.title === expected_inferred || g.title === expected_domain) {
-                        auto_groups[only_key] = { groupId: g.id, lastAutoTitle: g.title, lastAutoColor: g.color };
-                        tracked_group_ids.add(g.id);
-                        auto_groups_changed = true;
+
+            // Adopt any restored groups in main_window_id whose tabs all share one domain key
+            // and whose title matches the domain's custom or inferred label
+            const tracked_group_ids = new Set(Object.values(auto_groups).map(e => e.groupId));
+            for (const g of existing_groups) {
+                if (tracked_group_ids.has(g.id)) {
+                    continue;
+                }
+                const g_tabs = tabs.filter(t => t.groupId === g.id && !t.pinned);
+                if (g_tabs.length < 1) {
+                    continue;
+                }
+                const keys = new Set(g_tabs.map(t => get_domain_key(t.pendingUrl || t.url)));
+                if (keys.size === 1) {
+                    const [only_key] = keys;
+                    if (only_key && !auto_groups[only_key]) {
+                        const expected_custom = custom_names[only_key];
+                        const expected_inferred = infer_group_label(g_tabs, only_key);
+                        const expected_domain = domain_key_to_label(only_key);
+                        if (!g.title?.trim() || g.title === expected_custom || g.title === expected_inferred || g.title === expected_domain) {
+                            auto_groups[only_key] = { groupId: g.id, lastAutoTitle: g.title, lastAutoColor: g.color };
+                            tracked_group_ids.add(g.id);
+                            auto_groups_changed = true;
+                        }
                     }
                 }
             }
-        }
 
-        // Reverse map: groupId -> domain_key for tracked auto-groups
-        const auto_key_by_group_id = new Map();
-        for (const [key, entry] of Object.entries(auto_groups)) {
-            auto_key_by_group_id.set(entry.groupId, key);
-        }
+            // Reverse map: groupId -> domain_key for tracked auto-groups
+            const auto_key_by_group_id = new Map();
+            for (const [key, entry] of Object.entries(auto_groups)) {
+                auto_key_by_group_id.set(entry.groupId, key);
+            }
 
-        // First, ungroup any tab in a tracked auto-group that navigated to a different domain (or non-web URL)
-        for (const t of tabs) {
-            if (t.pinned || t.id === undefined || t.groupId === none_id) {
-                continue;
+            // First, ungroup any tab in a tracked auto-group that navigated to a different domain (or non-web URL),
+            // unless the user explicitly overrode this URL to belong to this group
+            for (const t of tabs) {
+                if (t.pinned || t.id === undefined || t.groupId === none_id) {
+                    continue;
+                }
+                const owner_key = auto_key_by_group_id.get(t.groupId);
+                if (owner_key === undefined) {
+                    continue; // user-created group, never touch
+                }
+                const tab_key = get_domain_key(t.pendingUrl || t.url);
+                if (tab_key !== owner_key) {
+                    const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
+                    const override = norm_url ? url_overrides[norm_url] : undefined;
+                    const current_group = existing_group_by_id.get(t.groupId);
+                    if (override?.title && current_group?.title &&
+                        (override.title === current_group.title ||
+                         base_group_title(override.title) === base_group_title(current_group.title))) {
+                        continue;
+                    }
+                    await ungroup_tabs_programmatically(t.id);
+                    t.groupId = none_id;
+                }
             }
-            const owner_key = auto_key_by_group_id.get(t.groupId);
-            if (owner_key === undefined) {
-                continue; // user-created group, never touch
-            }
-            const tab_key = get_domain_key(t.pendingUrl || t.url);
-            if (tab_key !== owner_key) {
-                await ungroup_tabs_programmatically(t.id);
-                t.groupId = none_id;
-            }
-        }
 
-        // Apply persistent URL -> task-group overrides before domain auto-grouping
-        const group_by_title = new Map();
-        for (const g of existing_groups) {
-            if (g.title && !group_by_title.has(g.title)) {
-                group_by_title.set(g.title, g);
+            // Apply persistent URL -> task-group overrides before domain auto-grouping
+            // Matches existing groups by exact title first, then by base title ignoring trailing "-"
+            const group_by_title = new Map();
+            const group_by_base = new Map();
+            for (const g of existing_groups) {
+                if (g.title) {
+                    if (!group_by_title.has(g.title)) {
+                        group_by_title.set(g.title, g);
+                    }
+                    const base = base_group_title(g.title);
+                    if (base && !group_by_base.has(base)) {
+                        group_by_base.set(base, g);
+                    }
+                }
             }
-        }
-        const overridden_tab_ids = new Set();
-        for (const t of tabs) {
-            if (t.pinned || t.id === undefined || is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
-                continue;
-            }
-            const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
-            if (!norm_url || !(norm_url in url_overrides)) {
-                continue;
-            }
-            // Only apply if tab is currently ungrouped or in a tracked auto-group (don't fight another manual group)
-            const in_other_manual_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
-            if (in_other_manual_group) {
+            const overridden_tab_ids = new Set();
+            for (const t of tabs) {
+                if (t.pinned || t.id === undefined || is_any_indicator_tab(t)) {
+                    continue;
+                }
+                const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
+                if (!norm_url || !(norm_url in url_overrides)) {
+                    continue;
+                }
+                // Only apply if tab is currently ungrouped or in a tracked auto-group (don't fight another manual group)
+                const in_other_manual_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
+                if (in_other_manual_group) {
+                    overridden_tab_ids.add(t.id);
+                    continue;
+                }
+                const override = url_overrides[norm_url];
+                if (!override?.title) {
+                    continue;
+                }
                 overridden_tab_ids.add(t.id);
-                continue;
-            }
-            const override = url_overrides[norm_url];
-            if (!override?.title) {
-                continue;
-            }
-            overridden_tab_ids.add(t.id);
-            let target_group = group_by_title.get(override.title);
-            if (target_group) {
-                if (t.groupId !== target_group.id) {
-                    await group_tabs_programmatically({ groupId: target_group.id, tabIds: t.id });
-                    t.groupId = target_group.id;
-                }
-            } else {
-                const new_group_id = await group_tabs_programmatically({
-                    createProperties: { windowId: main_window_id },
-                    tabIds: t.id
-                });
-                const update_props = { title: override.title };
-                if (override.color) {
-                    update_props.color = override.color;
-                }
-                await update_tab_group_programmatically(new_group_id, update_props);
-                const created = { id: new_group_id, title: override.title, color: override.color };
-                existing_group_by_id.set(new_group_id, created);
-                group_by_title.set(override.title, created);
-                t.groupId = new_group_id;
-            }
-        }
-
-        // Collect eligible unpinned tabs (either ungrouped or in a tracked auto-group) by domain key
-        const tabs_by_key = new Map();
-        for (const t of tabs) {
-            if (t.pinned || t.id === undefined || overridden_tab_ids.has(t.id) ||
-                is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
-                continue;
-            }
-            const in_user_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
-            if (in_user_group) {
-                continue;
-            }
-            const key = get_domain_key(t.pendingUrl || t.url);
-            if (!key) {
-                continue;
-            }
-            if (!tabs_by_key.has(key)) {
-                tabs_by_key.set(key, []);
-            }
-            tabs_by_key.get(key).push(t);
-        }
-
-        // Create new auto-groups for domains with 2+ eligible tabs, and keep existing auto-groups updated
-        // (existing auto-groups are never automatically dissolved when they drop down to 1 tab)
-        for (const [key, domain_tabs] of tabs_by_key) {
-            const entry = auto_groups[key];
-            const has_existing = Boolean(entry && existing_group_by_id.has(entry.groupId));
-            if (!has_existing && domain_tabs.length < 2) {
-                continue;
-            }
-
-            if (has_existing) {
-                const ungrouped_ids = domain_tabs
-                    .filter(t => t.groupId !== entry.groupId)
-                    .map(t => t.id);
-                if (ungrouped_ids.length > 0) {
-                    await group_tabs_programmatically({ groupId: entry.groupId, tabIds: ungrouped_ids });
-                }
-                const current_group = existing_group_by_id.get(entry.groupId);
-                // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
-                // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab)
-                if (current_group && (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim())) {
-                    const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
-                    if (current_group.title !== desired_title) {
-                        entry.lastAutoTitle = desired_title;
-                        auto_groups_changed = true;
-                        await chrome.storage.local.set({ auto_groups });
-                        await update_tab_group_programmatically(entry.groupId, { title: desired_title });
+                const override_base = base_group_title(override.title);
+                let target_group = group_by_title.get(override.title) ||
+                    (override_base ? group_by_base.get(override_base) : undefined);
+                if (target_group) {
+                    if (t.groupId !== target_group.id) {
+                        await group_tabs_programmatically({ groupId: target_group.id, tabIds: t.id });
+                        t.groupId = target_group.id;
                     }
+                } else {
+                    const new_group_id = await group_tabs_programmatically({
+                        createProperties: { windowId: main_window_id },
+                        tabIds: t.id
+                    });
+                    const update_props = { title: override.title };
+                    if (override.color) {
+                        update_props.color = override.color;
+                    }
+                    await update_tab_group_programmatically(new_group_id, update_props);
+                    const created = { id: new_group_id, title: override.title, color: override.color };
+                    existing_group_by_id.set(new_group_id, created);
+                    group_by_title.set(override.title, created);
+                    if (override_base && !group_by_base.has(override_base)) {
+                        group_by_base.set(override_base, created);
+                    }
+                    t.groupId = new_group_id;
                 }
-            } else {
-                const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
-                const desired_color = custom_colors[key] || color_for_domain_key(key);
-                const tab_ids = domain_tabs.map(t => t.id);
-                const new_group_id = await group_tabs_programmatically({
-                    createProperties: { windowId: main_window_id },
-                    tabIds: tab_ids
-                });
-                auto_groups[key] = {
-                    groupId: new_group_id,
-                    lastAutoTitle: desired_title,
-                    lastAutoColor: desired_color
-                };
-                auto_groups_changed = true;
+            }
+
+            // Collect eligible unpinned tabs (either ungrouped or in a tracked auto-group) by domain key
+            const tabs_by_key = new Map();
+            for (const t of tabs) {
+                if (t.pinned || t.id === undefined || overridden_tab_ids.has(t.id) ||
+                    is_main_indicator_tab(t) || is_exempt_indicator_tab(t)) {
+                    continue;
+                }
+                const in_user_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
+                if (in_user_group) {
+                    continue;
+                }
+                const key = get_domain_key(t.pendingUrl || t.url);
+                if (!key) {
+                    continue;
+                }
+                if (!tabs_by_key.has(key)) {
+                    tabs_by_key.set(key, []);
+                }
+                tabs_by_key.get(key).push(t);
+            }
+
+            // Create new auto-groups for domains with 2+ eligible tabs, and keep existing auto-groups updated
+            // (existing auto-groups are never automatically dissolved when they drop down to 1 tab)
+            for (const [key, domain_tabs] of tabs_by_key) {
+                const entry = auto_groups[key];
+                const has_existing = Boolean(entry && existing_group_by_id.has(entry.groupId));
+                if (!has_existing && domain_tabs.length < 2) {
+                    continue;
+                }
+
+                if (has_existing) {
+                    const ungrouped_ids = domain_tabs
+                        .filter(t => t.groupId !== entry.groupId)
+                        .map(t => t.id);
+                    if (ungrouped_ids.length > 0) {
+                        await group_tabs_programmatically({ groupId: entry.groupId, tabIds: ungrouped_ids });
+                    }
+                    const current_group = existing_group_by_id.get(entry.groupId);
+                    // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
+                    // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab)
+                    if (current_group && (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim())) {
+                        const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
+                        if (current_group.title !== desired_title) {
+                            entry.lastAutoTitle = desired_title;
+                            auto_groups_changed = true;
+                            await chrome.storage.local.set({ auto_groups });
+                            await update_tab_group_programmatically(entry.groupId, { title: desired_title });
+                        }
+                    }
+                } else {
+                    const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
+                    const desired_color = custom_colors[key] || color_for_domain_key(key);
+                    const tab_ids = domain_tabs.map(t => t.id);
+                    const new_group_id = await group_tabs_programmatically({
+                        createProperties: { windowId: main_window_id },
+                        tabIds: tab_ids
+                    });
+                    auto_groups[key] = {
+                        groupId: new_group_id,
+                        lastAutoTitle: desired_title,
+                        lastAutoColor: desired_color
+                    };
+                    auto_groups_changed = true;
+                    await chrome.storage.local.set({ auto_groups });
+                    await update_tab_group_programmatically(new_group_id, {
+                        title: desired_title,
+                        color: desired_color
+                    });
+                }
+            }
+
+            if (auto_groups_changed) {
                 await chrome.storage.local.set({ auto_groups });
-                await update_tab_group_programmatically(new_group_id, {
-                    title: desired_title,
-                    color: desired_color
-                });
             }
-        }
 
-        if (auto_groups_changed) {
-            await chrome.storage.local.set({ auto_groups });
-        }
-
-        // Keep layout tidy: pinned tabs -> tab groups (preserving relative order) -> ungrouped tabs
-        await keep_groups_before_ungrouped(main_window_id);
-    } catch (e) {
-        log(`unable to auto-group tabs (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            retrying = true;
-            setTimeout(() => {
-                auto_group_main_window(tries + 1);
-            }, 100);
-        }
+            // Keep layout tidy: pinned tabs -> tab groups (preserving relative order) -> ungrouped tabs
+            await keep_groups_before_ungrouped(main_window_id);
+        }, "unable to auto-group tabs");
     } finally {
-        if (!retrying) {
-            auto_grouping_in_progress = false;
-            if (auto_group_pending) {
-                auto_group_pending = false;
-                schedule_auto_group(100);
-            }
+        auto_grouping_in_progress = false;
+        if (auto_group_pending) {
+            auto_group_pending = false;
+            schedule_auto_group(100);
         }
     }
 }
@@ -1407,14 +1805,17 @@ async function set_group_autocollapse(group_id, enabled) {
     }
     try {
         const group = await chrome.tabGroups.get(group_id);
-        const base = (group.title || "").trim().replace(/-+$/, "").trim();
+        const old_title = group.title || "";
+        const base = base_group_title(old_title);
         const new_title = enabled ? `${base}-` : base;
-        if (new_title === group.title) {
+        if (new_title === old_title) {
             return;
         }
         const auto_groups = await get_auto_groups();
+        let is_auto_group = false;
         for (const [key, entry] of Object.entries(auto_groups)) {
             if (entry.groupId === group_id) {
+                is_auto_group = true;
                 entry.lastAutoTitle = new_title;
                 await chrome.storage.local.set({ auto_groups });
                 const custom_names = await get_custom_group_names();
@@ -1425,6 +1826,24 @@ async function set_group_autocollapse(group_id, enabled) {
                 }
                 await chrome.storage.local.set({ custom_group_names: custom_names });
                 break;
+            }
+        }
+        // Keep persistent URL task-group overrides in sync when toggling "-" on a task group
+        if (!is_auto_group && new_title) {
+            const url_overrides = await get_url_group_overrides();
+            let overrides_changed = false;
+            const group_tabs = await chrome.tabs.query({ windowId: group.windowId, groupId: group_id });
+            const group_urls = new Set(
+                group_tabs.map(t => normalize_url_for_override(t.pendingUrl || t.url)).filter(Boolean)
+            );
+            for (const [url, entry] of Object.entries(url_overrides)) {
+                if ((entry.title === old_title || group_urls.has(url)) && entry.title !== new_title) {
+                    url_overrides[url] = { ...entry, title: new_title };
+                    overrides_changed = true;
+                }
+            }
+            if (overrides_changed) {
+                await chrome.storage.local.set({ url_group_overrides: url_overrides });
             }
         }
         await update_tab_group_programmatically(group_id, { title: new_title });
@@ -1439,11 +1858,11 @@ async function set_group_autocollapse(group_id, enabled) {
     }
 }
 
-async function collapse_inactive_marked_groups(window_id, active_tab_id, tries = 0) {
+async function collapse_inactive_marked_groups(window_id, active_tab_id) {
     if (!chrome.tabGroups || await is_mobile()) {
         return;
     }
-    try {
+    await retry_on_drag_lock(async () => {
         const { main_window_id } = await chrome.storage.local.get("main_window_id");
         if (main_window_id === undefined || window_id !== main_window_id) {
             return;
@@ -1455,14 +1874,7 @@ async function collapse_inactive_marked_groups(window_id, active_tab_id, tries =
                 await update_tab_group_programmatically(g.id, { collapsed: true });
             }
         }
-    } catch (e) {
-        log(`unable to auto-collapse groups (try ${tries}): ${e}`);
-        if (tries < 50 && /dragging|cannot be edited/i.test(String(e))) {
-            setTimeout(() => {
-                collapse_inactive_marked_groups(window_id, active_tab_id, tries + 1);
-            }, 100);
-        }
-    }
+    }, `unable to auto-collapse groups in window ${window_id}`);
 }
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
@@ -1640,7 +2052,7 @@ chrome.tabs.onUpdated.addListener(
                 return;
             }
         }
-        if (changeInfo.pinned === false && (is_main_indicator_tab(tab) || is_exempt_indicator_tab(tab))) {
+        if (changeInfo.pinned === false && is_any_indicator_tab(tab)) {
             keep_indicator_tab_first(tab.windowId);
             return;
         }
@@ -1666,6 +2078,10 @@ chrome.tabs.onDetached.addListener(
             return;
         }
         try {
+            const old_win = await chrome.windows.get(detachInfo.oldWindowId);
+            if (old_win.incognito) {
+                return;
+            }
             const exempt_window_ids = await get_exempt_window_ids();
             if (exempt_window_ids.includes(detachInfo.oldWindowId)) {
                 await close_if_only_indicator_tab(detachInfo.oldWindowId);
@@ -1689,12 +2105,29 @@ chrome.tabs.onAttached.addListener(
         }
         try {
             const attached_tab = await chrome.tabs.get(tabId);
-            if (is_exempt_indicator_tab(attached_tab) || is_main_indicator_tab(attached_tab)) {
+            const win = await chrome.windows.get(attachInfo.newWindowId);
+            if (is_any_indicator_tab(attached_tab)) {
+                const { main_window_id } = await chrome.storage.local.get("main_window_id");
+                const exempt_window_ids = await get_exempt_window_ids();
+                const is_valid_home =
+                    (is_main_indicator_tab(attached_tab) && !win.incognito && attachInfo.newWindowId === main_window_id) ||
+                    (is_exempt_indicator_tab(attached_tab) && !win.incognito && exempt_window_ids.includes(attachInfo.newWindowId));
+                if (!is_valid_home) {
+                    await untrack_indicator_tab(tabId);
+                    await remove_tab_with_retry(tabId);
+                    await ensure_main_indicator_tab();
+                    for (const wid of exempt_window_ids) {
+                        await ensure_exempt_indicator_tab(wid);
+                    }
+                }
+                return;
+            }
+            if (win.incognito) {
+                await gather_incognito_tabs(attachInfo.newWindowId);
                 return;
             }
             const { main_window_id } = await chrome.storage.local.get("main_window_id");
             if (main_window_id !== undefined && attachInfo.newWindowId !== main_window_id) {
-                const win = await chrome.windows.get(attachInfo.newWindowId);
                 if (win.type === "normal") {
                     await add_exempt_window_id(attachInfo.newWindowId);
                     await ensure_exempt_indicator_tab(attachInfo.newWindowId);
@@ -1709,7 +2142,7 @@ chrome.tabs.onAttached.addListener(
 );
 
 // When a tab is closed (desktop only):
-// - in an exempt window: close the window if only the indicator tab remains, or restore the indicator tab if it was closed manually
+// - in a Satellite window: close the window if only the indicator tab remains, or restore the indicator tab if it was closed manually
 // - in the main window: restore the pinned indicator tab if closed manually, open a new tab if the last unpinned tab was closed, and update auto-groups
 chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
@@ -1719,6 +2152,10 @@ chrome.tabs.onRemoved.addListener(
             return;
         }
         try {
+            const win = await chrome.windows.get(removeInfo.windowId);
+            if (win.incognito) {
+                return;
+            }
             const exempt_window_ids = await get_exempt_window_ids();
             if (exempt_window_ids.includes(removeInfo.windowId)) {
                 const tabs = await chrome.tabs.query({ windowId: removeInfo.windowId });
@@ -1730,7 +2167,7 @@ chrome.tabs.onRemoved.addListener(
                 return;
             }
         } catch (e) {
-            log(`unable to handle tabs.onRemoved for exempt window: ${e}`);
+            log(`unable to handle tabs.onRemoved for satellite/incognito window: ${e}`);
         }
         await ensure_main_indicator_tab(removeInfo.windowId);
         await ensure_unpinned_tab(removeInfo.windowId);
@@ -1745,8 +2182,10 @@ chrome.tabs.onRemoved.addListener(
 //   recognizes any windows carrying restored exempt.html / main.html pinned tabs.
 async function reconcile_windows(is_fresh_startup = false) {
     try {
-        const normal_windows = (await chrome.windows.getAll({ populate: true }))
+        const all_normal_windows = (await chrome.windows.getAll({ populate: true }))
             .filter(w => w.type === "normal");
+        const normal_windows = all_normal_windows.filter(w => !w.incognito);
+        const incognito_windows = all_normal_windows.filter(w => w.incognito);
         const open_normal_ids = new Set(normal_windows.map(w => w.id));
 
         const stored_exempt = is_fresh_startup
@@ -1812,6 +2251,7 @@ async function reconcile_windows(is_fresh_startup = false) {
                 const current_window = await chrome.windows.getLastFocused();
                 if (current_window &&
                     current_window.type === "normal" &&
+                    !current_window.incognito &&
                     !exempt_window_ids.includes(current_window.id)) {
                     fallback_window_id = current_window.id;
                 }
@@ -1830,6 +2270,10 @@ async function reconcile_windows(is_fresh_startup = false) {
         for (const wid of exempt_window_ids) {
             await ensure_exempt_indicator_tab(wid);
         }
+        if (incognito_windows.length > 1) {
+            await gather_incognito_tabs();
+        }
+        await restore_saved_satellite_windows();
         schedule_auto_group(250);
     } catch (e) {
         log(`unable to reconcile windows: ${e}`);

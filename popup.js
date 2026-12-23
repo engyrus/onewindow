@@ -2,9 +2,23 @@ const MAIN_TAB_URL = chrome.runtime.getURL("main.html");
 const EXEMPT_TAB_URL = chrome.runtime.getURL("exempt.html");
 const MAIN_ICON_URL = "icons/icon32.png";
 const EXEMPT_ICON_URL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4ed8'/%3E%3Cpath d='M9 23L23 9m0 0h-9.5M23 9v9.5' fill='none' stroke='%23ffffff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+const INCOGNITO_ICON_URL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4ed8'/%3E%3Cpath d='M11 7.5h10v3.3h-3.1v10.4H21v3.3H11v-3.3h3.1V10.8H11z' fill='%23ffffff'/%3E%3C/svg%3E";
 
 const manifest = chrome.runtime.getManifest();
 document.getElementById("ext-version").textContent = `v${manifest.version}`;
+
+async function hideDesktopActionsOnMobile() {
+    try {
+        const info = await chrome.runtime.getPlatformInfo();
+        if (info.os === "android") {
+            document.getElementById("open-new-window").hidden = true;
+            document.getElementById("incognito-convert").hidden = true;
+        }
+    } catch {
+        // ignore
+    }
+}
+hideDesktopActionsOnMobile();
 
 function isIndicatorTab(tab) {
     return tab.url === MAIN_TAB_URL ||
@@ -12,6 +26,8 @@ function isIndicatorTab(tab) {
         tab.url === EXEMPT_TAB_URL ||
         tab.pendingUrl === EXEMPT_TAB_URL;
 }
+
+let currentWindowId;
 
 async function renderWindows() {
     const listEl = document.getElementById("window-list");
@@ -22,9 +38,23 @@ async function renderWindows() {
         chrome.windows.getCurrent(),
         chrome.storage.local.get(["main_window_id", "exempt_window_ids"])
     ]);
+    currentWindowId = currentWin.id;
+
+    if (currentWin.incognito) {
+        try {
+            const info = await chrome.runtime.getPlatformInfo();
+            if (info.os !== "android") {
+                document.getElementById("incognito-convert").hidden = false;
+            }
+        } catch {
+            document.getElementById("incognito-convert").hidden = false;
+        }
+    }
 
     const normalWindows = windows.filter(w => w.type === "normal");
-    const byId = new Map(normalWindows.map(w => [w.id, w]));
+    const regularWindows = normalWindows.filter(w => !w.incognito);
+    const incognitoWindows = normalWindows.filter(w => w.incognito);
+    const byId = new Map(regularWindows.map(w => [w.id, w]));
     const mainWindowId = state.main_window_id;
     const exemptIds = state.exempt_window_ids || [];
 
@@ -33,36 +63,50 @@ async function renderWindows() {
 
     // 1. Main window first
     if (mainWindowId !== undefined && byId.has(mainWindowId)) {
-        ordered.push({ win: byId.get(mainWindowId), isMain: true });
+        ordered.push({ win: byId.get(mainWindowId), kind: "main" });
         seen.add(mainWindowId);
     }
 
-    // 2. Exempt windows in reverse open order (most recent first)
+    // 2. Satellite windows in reverse open order (most recent first)
     for (let i = exemptIds.length - 1; i >= 0; i--) {
         const id = exemptIds[i];
         if (!seen.has(id) && byId.has(id)) {
-            ordered.push({ win: byId.get(id), isMain: false });
+            ordered.push({ win: byId.get(id), kind: "satellite" });
             seen.add(id);
         }
     }
 
-    // 3. Any other normal windows (fallback if main_window_id wasn't set yet)
-    for (const w of normalWindows) {
+    // 3. Any other regular normal windows (fallback if main_window_id wasn't set yet)
+    for (const w of regularWindows) {
         if (!seen.has(w.id)) {
-            const isMain = ordered.length === 0;
-            ordered.push({ win: w, isMain });
+            const kind = ordered.length === 0 ? "main" : "satellite";
+            ordered.push({ win: w, kind });
             seen.add(w.id);
         }
     }
 
-    document.getElementById("merge-all-windows").disabled = ordered.length <= 1;
+    // 4. Incognito windows (treated as non-mergeable satellites)
+    for (const w of incognitoWindows) {
+        ordered.push({ win: w, kind: "incognito" });
+    }
 
-    for (const { win, isMain } of ordered) {
+    document.getElementById("merge-all-windows").disabled = regularWindows.length <= 1;
+
+    for (const { win, kind } of ordered) {
         const tabs = win.tabs || [];
         const realTabs = tabs.filter(t => !isIndicatorTab(t));
         const activeTab = tabs.find(t => t.active && !isIndicatorTab(t)) || realTabs[0] || tabs[0];
         const othersCount = Math.max(0, realTabs.length - 1);
-        const roleLabel = isMain ? "Main Window" : "Satellite Window";
+        const roleLabel = kind === "main"
+            ? "Main Window"
+            : kind === "incognito"
+                ? "Incognito Window"
+                : "Satellite Window";
+        const iconUrl = kind === "main"
+            ? MAIN_ICON_URL
+            : kind === "incognito"
+                ? INCOGNITO_ICON_URL
+                : EXEMPT_ICON_URL;
         const tabTitle = activeTab?.title || roleLabel;
 
         const btn = document.createElement("button");
@@ -72,7 +116,7 @@ async function renderWindows() {
 
         const img = document.createElement("img");
         img.className = "window-icon";
-        img.src = isMain ? MAIN_ICON_URL : EXEMPT_ICON_URL;
+        img.src = iconUrl;
         img.alt = roleLabel;
 
         const info = document.createElement("span");
@@ -122,6 +166,20 @@ document.getElementById("merge-all-windows").addEventListener("click", async () 
         await chrome.runtime.sendMessage({ action: "merge-all-windows" });
     } catch {
         // ignore
+    }
+    window.close();
+});
+
+document.getElementById("convert-to-satellite").addEventListener("click", async () => {
+    if (currentWindowId !== undefined) {
+        try {
+            await chrome.runtime.sendMessage({
+                action: "convert-incognito-to-satellite",
+                windowId: currentWindowId
+            });
+        } catch {
+            // ignore
+        }
     }
     window.close();
 });
