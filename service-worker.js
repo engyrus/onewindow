@@ -685,6 +685,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                         await set_group_autocollapse(message.groupId, Boolean(message.enabled));
                     }
                     break;
+                case "get-domain-routing-state": {
+                    const state = await get_domain_routing_state();
+                    sendResponse({ ok: true, ...state });
+                    return;
+                }
+                case "set-domain-group-override":
+                    if (message.domainKey) {
+                        await set_domain_group_override(
+                            message.domainKey,
+                            message.groupTitle || null,
+                            message.groupColor || null
+                        );
+                    }
+                    break;
             }
             sendResponse({ ok: true });
         } catch (e) {
@@ -1068,6 +1082,7 @@ chrome.tabs.onCreated.addListener(
         }
         const this_window_id = this_tab.windowId;
         setTimeout(async () => {
+            await track_google_account_for_tab(this_tab);
             const exempt_window_ids = await get_exempt_window_ids();
             if (exempt_window_ids.includes(this_window_id)) {
                 await dedupe_internal_tab(this_tab);
@@ -1291,7 +1306,241 @@ async function dedupe_internal_tab(tab) {
     }
 }
 
-function get_domain_key(url) {
+const SUBSCRIPT_DIGITS = "₀₁₂₃₄₅₆₇₈₉";
+
+function to_subscript(n) {
+    return String(n).replace(/\d/g, d => SUBSCRIPT_DIGITS[Number(d)]);
+}
+
+function is_google_url(url) {
+    if (!url) {
+        return false;
+    }
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return false;
+        }
+        const host = parsed.hostname.toLowerCase();
+        return host === "google.com" || host.endsWith(".google.com");
+    } catch {
+        return false;
+    }
+}
+
+function get_google_account_index_from_url(url) {
+    if (!is_google_url(url)) {
+        return null;
+    }
+    try {
+        const parsed = new URL(url);
+        const match = parsed.pathname.match(/(?:^|\/)u\/(\d+)(?:\/|$)/);
+        if (match) {
+            return Number(match[1]);
+        }
+        const authuser = parsed.searchParams.get("authuser");
+        if (authuser && /^\d+$/.test(authuser)) {
+            return Number(authuser);
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+function get_google_doc_account_key(url) {
+    if (!is_google_url(url)) {
+        return null;
+    }
+    try {
+        const parsed = new URL(url);
+        const host = parsed.hostname.toLowerCase().replace(/^(www|m|mobile|old)\./, "");
+        if (host === "docs.google.com") {
+            const match = parsed.pathname.match(/^\/([^/]+)\/(?:u\/\d+\/)?d\/([^/]+)/i);
+            if (match) {
+                return `docs.google.com/${match[1].toLowerCase()}/d/${match[2]}`;
+            }
+        }
+        return normalize_url_for_override(url);
+    } catch {
+        return null;
+    }
+}
+
+function split_domain_key_account(domain_key) {
+    const match = domain_key.match(/^(.+)\/u\/(\d+)$/);
+    if (match) {
+        return { base_key: match[1], account: Number(match[2]) };
+    }
+    return { base_key: domain_key, account: null };
+}
+
+async function get_tab_google_accounts() {
+    try {
+        const { tab_google_accounts = {} } = await chrome.storage.session.get("tab_google_accounts");
+        return tab_google_accounts;
+    } catch {
+        return {};
+    }
+}
+
+async function set_tab_google_account(tab_id, account) {
+    if (tab_id === undefined || account === null || account === undefined) {
+        return;
+    }
+    try {
+        const accounts = await get_tab_google_accounts();
+        const key = String(tab_id);
+        if (accounts[key] !== account) {
+            accounts[key] = account;
+            await chrome.storage.session.set({ tab_google_accounts: accounts });
+        }
+    } catch {
+        // ignore
+    }
+}
+
+async function untrack_tab_google_account(tab_id) {
+    if (tab_id === undefined) {
+        return;
+    }
+    try {
+        const accounts = await get_tab_google_accounts();
+        const key = String(tab_id);
+        if (key in accounts) {
+            delete accounts[key];
+            await chrome.storage.session.set({ tab_google_accounts: accounts });
+        }
+    } catch {
+        // ignore
+    }
+}
+
+async function get_google_url_accounts() {
+    try {
+        const { google_url_accounts = {} } = await chrome.storage.local.get("google_url_accounts");
+        return google_url_accounts;
+    } catch {
+        return {};
+    }
+}
+
+async function remember_google_url_account(url, account) {
+    const doc_key = get_google_doc_account_key(url);
+    if (!doc_key || account === null || account === undefined) {
+        return;
+    }
+    try {
+        const url_accounts = await get_google_url_accounts();
+        if (account > 0) {
+            if (url_accounts[doc_key] !== account) {
+                url_accounts[doc_key] = account;
+                await chrome.storage.local.set({ google_url_accounts: url_accounts });
+            }
+        } else if (doc_key in url_accounts) {
+            delete url_accounts[doc_key];
+            await chrome.storage.local.set({ google_url_accounts: url_accounts });
+        }
+    } catch {
+        // ignore
+    }
+}
+
+// Track Google multi-account (/u/N/) context for a tab, inheriting from its opener tab when
+// the opened URL omits /u/N/ (e.g. docs.google.com/document/d/<id>/edit opened from a /u/3/ landing page).
+async function track_google_account_for_tab(tab, url_override = null) {
+    if (!tab || tab.id === undefined || tab.incognito) {
+        return;
+    }
+    const url = url_override || tab.pendingUrl || tab.url || "";
+    try {
+        const tab_accounts = await get_tab_google_accounts();
+        const tab_key = String(tab.id);
+
+        if (is_google_url(url)) {
+            const explicit = get_google_account_index_from_url(url);
+            if (explicit !== null) {
+                await set_tab_google_account(tab.id, explicit);
+                await remember_google_url_account(url, explicit);
+                return;
+            }
+            if (tab_key in tab_accounts) {
+                await remember_google_url_account(url, tab_accounts[tab_key]);
+                return;
+            }
+            if (tab.openerTabId !== undefined) {
+                let opener_acct = null;
+                try {
+                    const opener = await chrome.tabs.get(tab.openerTabId);
+                    opener_acct = get_google_account_index_from_url(opener.pendingUrl || opener.url);
+                } catch {
+                    // opener may already be closed
+                }
+                if (opener_acct === null && String(tab.openerTabId) in tab_accounts) {
+                    opener_acct = tab_accounts[String(tab.openerTabId)];
+                }
+                if (opener_acct !== null) {
+                    await set_tab_google_account(tab.id, opener_acct);
+                    await remember_google_url_account(url, opener_acct);
+                }
+            }
+            return;
+        }
+
+        if (url && url !== "about:blank") {
+            await untrack_tab_google_account(tab.id);
+            return;
+        }
+
+        // URL not populated yet (e.g. initial tabs.onCreated): pre-inherit from opener if it's a Google tab
+        if (tab.openerTabId !== undefined) {
+            let opener_acct = null;
+            try {
+                const opener = await chrome.tabs.get(tab.openerTabId);
+                opener_acct = get_google_account_index_from_url(opener.pendingUrl || opener.url);
+            } catch {
+                // ignore
+            }
+            if (opener_acct === null && String(tab.openerTabId) in tab_accounts) {
+                opener_acct = tab_accounts[String(tab.openerTabId)];
+            }
+            if (opener_acct !== null) {
+                await set_tab_google_account(tab.id, opener_acct);
+            }
+        }
+    } catch (e) {
+        log(`unable to track Google account for tab ${tab.id}: ${e}`);
+    }
+}
+
+function resolve_tab_domain_key(tab, tab_by_id, tab_google_accounts, google_url_accounts) {
+    const url = tab?.pendingUrl || tab?.url;
+    if (!is_google_url(url)) {
+        return get_domain_key(url);
+    }
+    let acct = get_google_account_index_from_url(url);
+    if (acct === null && tab?.id !== undefined && String(tab.id) in tab_google_accounts) {
+        acct = tab_google_accounts[String(tab.id)];
+    }
+    if (acct === null && tab?.openerTabId !== undefined) {
+        const opener = tab_by_id?.get(tab.openerTabId);
+        if (opener) {
+            acct = get_google_account_index_from_url(opener.pendingUrl || opener.url);
+        }
+        if (acct === null && String(tab.openerTabId) in tab_google_accounts) {
+            acct = tab_google_accounts[String(tab.openerTabId)];
+        }
+    }
+    if (acct === null) {
+        const doc_key = get_google_doc_account_key(url);
+        if (doc_key && doc_key in google_url_accounts) {
+            acct = google_url_accounts[doc_key];
+        }
+    }
+    return get_domain_key(url, acct);
+}
+
+function get_domain_key(url, google_account = null) {
     if (!url) {
         return null;
     }
@@ -1309,7 +1558,16 @@ function get_domain_key(url) {
                     host = `${first_seg}.google.com`;
                 }
             }
-            return host || null;
+            if (!host) {
+                return null;
+            }
+            if (host === "google.com" || host.endsWith(".google.com")) {
+                const acct = get_google_account_index_from_url(url) ?? google_account;
+                if (acct !== null && acct !== undefined && acct > 0) {
+                    return `${host}/u/${acct}`;
+                }
+            }
+            return host;
         }
         // Don't group blank / New Tab pages into a scheme group (any browser scheme)
         if (parsed.hostname.toLowerCase() === "newtab" && (parsed.pathname === "" || parsed.pathname === "/")) {
@@ -1324,8 +1582,96 @@ function get_domain_key(url) {
     }
 }
 
-function domain_key_to_label(domain_key) {
-    return domain_key;
+async function get_google_account_labels() {
+    try {
+        const { google_account_labels = {} } = await chrome.storage.local.get("google_account_labels");
+        return google_account_labels;
+    } catch {
+        return {};
+    }
+}
+
+function extract_gmail_account_label(url, title) {
+    if (!url || !title) {
+        return null;
+    }
+    try {
+        const parsed = new URL(url);
+        if (parsed.hostname.toLowerCase() !== "mail.google.com") {
+            return null;
+        }
+        const account = get_google_account_index_from_url(url) ?? 0;
+        const parts = title.split(/\s+(?:-|–|—)\s+/).map(clean_title_segment).filter(Boolean);
+        let email = null;
+        for (let i = parts.length - 1; i >= 0; i--) {
+            if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parts[i])) {
+                email = parts[i].toLowerCase();
+                break;
+            }
+        }
+        if (!email) {
+            return null;
+        }
+        const label = email.endsWith("@gmail.com") ? email.slice(0, -"@gmail.com".length) : email;
+        return { account, label };
+    } catch {
+        return null;
+    }
+}
+
+async function learn_google_account_label_from_tab(tab) {
+    if (!tab || tab.incognito) {
+        return false;
+    }
+    const extracted = extract_gmail_account_label(tab.pendingUrl || tab.url, tab.title);
+    if (!extracted) {
+        return false;
+    }
+    try {
+        const labels = await get_google_account_labels();
+        const key = String(extracted.account);
+        if (labels[key] !== extracted.label) {
+            labels[key] = extracted.label;
+            await chrome.storage.local.set({ google_account_labels: labels });
+            return true;
+        }
+    } catch {
+        // ignore
+    }
+    return false;
+}
+
+const GOOGLE_ACCOUNT_SUBDOMAINS = new Set([
+    "docs", "document", "spreadsheets", "presentation", "forms", "drawings",
+    "mail", "drive", "calendar", "keep", "photos", "chat", "meet",
+    "contacts", "voice", "classroom", "sites", "script", "admin"
+]);
+
+function is_google_account_domain(base_key) {
+    if (!base_key || !base_key.endsWith(".google.com")) {
+        return false;
+    }
+    const sub = base_key.slice(0, -".google.com".length);
+    return GOOGLE_ACCOUNT_SUBDOMAINS.has(sub);
+}
+
+function format_google_account_suffix(base_key, account, google_account_labels = {}) {
+    if (account !== null && account !== undefined && account > 0) {
+        const label = google_account_labels?.[String(account)];
+        return label ? ` (${label})` : to_subscript(account);
+    }
+    if (is_google_account_domain(base_key)) {
+        const label0 = google_account_labels?.["0"];
+        if (label0) {
+            return ` (${label0})`;
+        }
+    }
+    return "";
+}
+
+function domain_key_to_label(domain_key, google_account_labels = {}) {
+    const { base_key, account } = split_domain_key_account(domain_key);
+    return `${base_key}${format_google_account_suffix(base_key, account, google_account_labels)}`;
 }
 
 function color_for_domain_key(domain_key) {
@@ -1363,9 +1709,11 @@ function pick_consensus_segment(segments) {
     return null;
 }
 
-function infer_group_label(tabs, domain_key) {
-    if (!domain_key.includes(".")) {
-        return domain_key;
+function infer_group_label(tabs, domain_key, google_account_labels = {}) {
+    const { base_key, account } = split_domain_key_account(domain_key);
+    const suffix_str = format_google_account_suffix(base_key, account, google_account_labels);
+    if (!base_key.includes(".")) {
+        return `${base_key}${suffix_str}`;
     }
     const usable_titles = tabs
         .map(t => clean_title_segment(t.title))
@@ -1381,7 +1729,7 @@ function infer_group_label(tabs, domain_key) {
             const suffixes = split_titles.map(parts => parts[parts.length - 1]);
             const suffix = pick_consensus_segment(suffixes);
             if (suffix) {
-                return suffix;
+                return `${suffix}${suffix_str}`;
             }
             // Fall back to common prefix (e.g. "Amazon.com: ..."), stripping leading "(3) " counts
             const prefixes = split_titles
@@ -1389,11 +1737,11 @@ function infer_group_label(tabs, domain_key) {
                 .filter(Boolean);
             const prefix = pick_consensus_segment(prefixes);
             if (prefix) {
-                return prefix;
+                return `${prefix}${suffix_str}`;
             }
         }
     }
-    return domain_key_to_label(domain_key);
+    return domain_key_to_label(domain_key, google_account_labels);
 }
 
 async function get_auto_groups() {
@@ -1438,6 +1786,207 @@ function normalize_url_for_override(url) {
 async function get_url_group_overrides() {
     const { url_group_overrides = {} } = await chrome.storage.local.get("url_group_overrides");
     return url_group_overrides;
+}
+
+async function get_domain_group_overrides() {
+    const { domain_group_overrides = {} } = await chrome.storage.local.get("domain_group_overrides");
+    return domain_group_overrides;
+}
+
+const custom_group_last_titles = new Map();
+
+async function get_domain_routing_state() {
+    if (!chrome.tabGroups || await is_mobile()) {
+        return { customGroups: [], domains: [] };
+    }
+    try {
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
+        if (main_window_id === undefined) {
+            return { customGroups: [], domains: [] };
+        }
+        const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+        const [tabs, groups, auto_groups, domain_overrides, tab_google_accounts, google_url_accounts, google_account_labels] = await Promise.all([
+            chrome.tabs.query({ windowId: main_window_id }),
+            chrome.tabGroups.query({ windowId: main_window_id }),
+            get_auto_groups(),
+            get_domain_group_overrides(),
+            get_tab_google_accounts(),
+            get_google_url_accounts(),
+            get_google_account_labels()
+        ]);
+
+        const auto_key_by_group_id = new Map();
+        for (const [key, entry] of Object.entries(auto_groups)) {
+            auto_key_by_group_id.set(entry.groupId, key);
+        }
+
+        // Custom (non-auto) named groups in the Main Window
+        const custom_groups = [];
+        const seen_titles = new Set();
+        for (const g of groups) {
+            const title = (g.title || "").trim();
+            if (!auto_key_by_group_id.has(g.id) && title) {
+                custom_group_last_titles.set(g.id, g.title);
+                if (!seen_titles.has(title)) {
+                    seen_titles.add(title);
+                    custom_groups.push({ id: g.id, title: g.title, color: g.color });
+                }
+            }
+        }
+        // Also include saved override group titles whose group isn't currently open
+        for (const entry of Object.values(domain_overrides)) {
+            const title = (entry?.title || "").trim();
+            if (title && !seen_titles.has(title)) {
+                const base = base_group_title(title);
+                const matches_open = custom_groups.some(g => base_group_title(g.title) === base);
+                if (!matches_open) {
+                    seen_titles.add(title);
+                    custom_groups.push({ id: null, title: entry.title, color: entry.color || "grey" });
+                }
+            }
+        }
+
+        const tab_by_id = new Map(tabs.map(t => [t.id, t]));
+        const domain_map = new Map();
+
+        // 1. All saved domain rules
+        for (const [key, entry] of Object.entries(domain_overrides)) {
+            if (entry?.title) {
+                domain_map.set(key, {
+                    key,
+                    label: domain_key_to_label(key, google_account_labels),
+                    assignedTitle: entry.title
+                });
+            }
+        }
+
+        // 2. Domains of ungrouped tabs AND tabs manually placed into a group that isn't their own domain auto-group
+        for (const t of tabs) {
+            if (t.pinned || t.id === undefined || is_any_indicator_tab(t)) {
+                continue;
+            }
+            const key = resolve_tab_domain_key(t, tab_by_id, tab_google_accounts, google_url_accounts);
+            if (!key || domain_map.has(key)) {
+                continue;
+            }
+            const is_ungrouped = t.groupId === none_id;
+            const owner_key = auto_key_by_group_id.get(t.groupId);
+            const is_in_own_auto_group = !is_ungrouped && owner_key === key;
+            if (is_ungrouped || !is_in_own_auto_group) {
+                domain_map.set(key, {
+                    key,
+                    label: domain_key_to_label(key, google_account_labels),
+                    assignedTitle: ""
+                });
+            }
+        }
+
+        const domains = Array.from(domain_map.values()).sort((a, b) => {
+            const a_assigned = a.assignedTitle ? 0 : 1;
+            const b_assigned = b.assignedTitle ? 0 : 1;
+            if (a_assigned !== b_assigned) {
+                return a_assigned - b_assigned;
+            }
+            return a.label.localeCompare(b.label);
+        });
+
+        return { customGroups: custom_groups, domains };
+    } catch (e) {
+        log(`unable to get domain routing state: ${e}`);
+        return { customGroups: [], domains: [] };
+    }
+}
+
+async function set_domain_group_override(domain_key, group_title, group_color) {
+    if (!chrome.tabGroups || await is_mobile() || !domain_key) {
+        return;
+    }
+    try {
+        const [domain_overrides, url_overrides] = await Promise.all([
+            get_domain_group_overrides(),
+            get_url_group_overrides()
+        ]);
+        const prev = domain_overrides[domain_key];
+        const trimmed_title = (group_title || "").trim();
+
+        if (!trimmed_title) {
+            if (domain_key in domain_overrides) {
+                delete domain_overrides[domain_key];
+                await chrome.storage.local.set({ domain_group_overrides: domain_overrides });
+            }
+            // Ungroup tabs of this domain that were in the previously assigned group (unless pinned by exact URL override)
+            if (prev?.title) {
+                const { main_window_id } = await chrome.storage.local.get("main_window_id");
+                if (main_window_id !== undefined) {
+                    const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
+                    const [tabs, groups, tab_google_accounts, google_url_accounts] = await Promise.all([
+                        chrome.tabs.query({ windowId: main_window_id }),
+                        chrome.tabGroups.query({ windowId: main_window_id }),
+                        get_tab_google_accounts(),
+                        get_google_url_accounts()
+                    ]);
+                    const group_by_id = new Map(groups.map(g => [g.id, g]));
+                    const tab_by_id = new Map(tabs.map(t => [t.id, t]));
+                    const prev_base = base_group_title(prev.title);
+                    for (const t of tabs) {
+                        if (t.pinned || t.id === undefined || t.groupId === none_id) {
+                            continue;
+                        }
+                        const key = resolve_tab_domain_key(t, tab_by_id, tab_google_accounts, google_url_accounts);
+                        if (key !== domain_key) {
+                            continue;
+                        }
+                        const g = group_by_id.get(t.groupId);
+                        if (!g?.title || (g.title !== prev.title && base_group_title(g.title) !== prev_base)) {
+                            continue;
+                        }
+                        const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
+                        if (norm_url && norm_url in url_overrides) {
+                            continue;
+                        }
+                        await ungroup_tabs_programmatically(t.id);
+                    }
+                }
+            }
+            await auto_group_main_window();
+            return;
+        }
+
+        // Resolve color from an open group if not provided
+        let resolved_color = group_color;
+        const { main_window_id } = await chrome.storage.local.get("main_window_id");
+        if (main_window_id !== undefined) {
+            const groups = await chrome.tabGroups.query({ windowId: main_window_id });
+            const target_base = base_group_title(trimmed_title);
+            const match = groups.find(g => g.title === trimmed_title || base_group_title(g.title) === target_base);
+            if (match) {
+                resolved_color = match.color;
+            }
+        }
+
+        domain_overrides[domain_key] = { title: trimmed_title, color: resolved_color || "grey" };
+        await chrome.storage.local.set({ domain_group_overrides: domain_overrides });
+
+        // Clean up redundant exact-URL overrides for this domain pointing to the same target group
+        const target_base = base_group_title(trimmed_title);
+        let url_overrides_changed = false;
+        for (const [url, entry] of Object.entries(url_overrides)) {
+            if (entry?.title && (entry.title === trimmed_title || base_group_title(entry.title) === target_base)) {
+                const url_key = get_domain_key(url);
+                if (url_key === domain_key) {
+                    delete url_overrides[url];
+                    url_overrides_changed = true;
+                }
+            }
+        }
+        if (url_overrides_changed) {
+            await chrome.storage.local.set({ url_group_overrides: url_overrides });
+        }
+
+        await auto_group_main_window();
+    } catch (e) {
+        log(`unable to set domain group override for ${domain_key}: ${e}`);
+    }
 }
 
 let auto_group_timer = null;
@@ -1516,14 +2065,37 @@ async function auto_group_main_window() {
                 return;
             }
             const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
-            const [tabs, existing_groups, auto_groups, custom_names, custom_colors, url_overrides] = await Promise.all([
+            const [tabs, existing_groups, auto_groups, custom_names, custom_colors, url_overrides, domain_overrides, tab_google_accounts, google_url_accounts, google_account_labels] = await Promise.all([
                 chrome.tabs.query({ windowId: main_window_id }),
                 chrome.tabGroups.query({ windowId: main_window_id }),
                 get_auto_groups(),
                 get_custom_group_names(),
                 get_custom_group_colors(),
-                get_url_group_overrides()
+                get_url_group_overrides(),
+                get_domain_group_overrides(),
+                get_tab_google_accounts(),
+                get_google_url_accounts(),
+                get_google_account_labels()
             ]);
+
+            // Discover /u/N -> email/username mappings from any open Gmail tabs
+            let account_labels_changed = false;
+            for (const t of tabs) {
+                const extracted = extract_gmail_account_label(t.pendingUrl || t.url, t.title);
+                if (extracted) {
+                    const acct_key = String(extracted.account);
+                    if (google_account_labels[acct_key] !== extracted.label) {
+                        google_account_labels[acct_key] = extracted.label;
+                        account_labels_changed = true;
+                    }
+                }
+            }
+            if (account_labels_changed) {
+                await chrome.storage.local.set({ google_account_labels });
+            }
+
+            const tab_by_id = new Map(tabs.map(t => [t.id, t]));
+            const get_tab_key = (t) => resolve_tab_domain_key(t, tab_by_id, tab_google_accounts, google_url_accounts);
 
             const existing_group_by_id = new Map(existing_groups.map(g => [g.id, g]));
             let auto_groups_changed = false;
@@ -1547,13 +2119,13 @@ async function auto_group_main_window() {
                 if (g_tabs.length < 1) {
                     continue;
                 }
-                const keys = new Set(g_tabs.map(t => get_domain_key(t.pendingUrl || t.url)));
+                const keys = new Set(g_tabs.map(get_tab_key));
                 if (keys.size === 1) {
                     const [only_key] = keys;
                     if (only_key && !auto_groups[only_key]) {
                         const expected_custom = custom_names[only_key];
-                        const expected_inferred = infer_group_label(g_tabs, only_key);
-                        const expected_domain = domain_key_to_label(only_key);
+                        const expected_inferred = infer_group_label(g_tabs, only_key, google_account_labels);
+                        const expected_domain = domain_key_to_label(only_key, google_account_labels);
                         if (!g.title?.trim() || g.title === expected_custom || g.title === expected_inferred || g.title === expected_domain) {
                             auto_groups[only_key] = { groupId: g.id, lastAutoTitle: g.title, lastAutoColor: g.color };
                             tracked_group_ids.add(g.id);
@@ -1579,10 +2151,10 @@ async function auto_group_main_window() {
                 if (owner_key === undefined) {
                     continue; // user-created group, never touch
                 }
-                const tab_key = get_domain_key(t.pendingUrl || t.url);
+                const tab_key = get_tab_key(t);
                 if (tab_key !== owner_key) {
                     const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
-                    const override = norm_url ? url_overrides[norm_url] : undefined;
+                    const override = (norm_url && url_overrides[norm_url]) || (tab_key && domain_overrides[tab_key]);
                     const current_group = existing_group_by_id.get(t.groupId);
                     if (override?.title && current_group?.title &&
                         (override.title === current_group.title ||
@@ -1615,17 +2187,17 @@ async function auto_group_main_window() {
                     continue;
                 }
                 const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
-                if (!norm_url || !(norm_url in url_overrides)) {
+                const tab_key = get_tab_key(t);
+                const url_override = norm_url ? url_overrides[norm_url] : undefined;
+                const domain_override = tab_key ? domain_overrides[tab_key] : undefined;
+                const override = url_override || domain_override;
+                if (!override?.title) {
                     continue;
                 }
                 // Only apply if tab is currently ungrouped or in a tracked auto-group (don't fight another manual group)
                 const in_other_manual_group = t.groupId !== none_id && !auto_key_by_group_id.has(t.groupId);
                 if (in_other_manual_group) {
                     overridden_tab_ids.add(t.id);
-                    continue;
-                }
-                const override = url_overrides[norm_url];
-                if (!override?.title) {
                     continue;
                 }
                 overridden_tab_ids.add(t.id);
@@ -1668,7 +2240,7 @@ async function auto_group_main_window() {
                 if (in_user_group) {
                     continue;
                 }
-                const key = get_domain_key(t.pendingUrl || t.url);
+                const key = get_tab_key(t);
                 if (!key) {
                     continue;
                 }
@@ -1696,10 +2268,29 @@ async function auto_group_main_window() {
                     }
                     const current_group = existing_group_by_id.get(entry.groupId);
                     // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
-                    // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab)
-                    if (current_group && (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim())) {
-                        const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
-                        if (current_group.title !== desired_title) {
+                    // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab,
+                    // while still upgrading a subscript fallback like "Google Docs₃" once Gmail reveals the username)
+                    if (current_group) {
+                        let desired_title = null;
+                        if (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim()) {
+                            desired_title = custom_names[key] || infer_group_label(domain_tabs, key, google_account_labels);
+                        } else if (!custom_names[key]) {
+                            const { base_key, account } = split_domain_key_account(key);
+                            if (account !== null && account > 0) {
+                                const learned_label = google_account_labels[String(account)];
+                                const old_sub = to_subscript(account);
+                                if (learned_label && old_sub && current_group.title?.endsWith(old_sub)) {
+                                    desired_title = `${current_group.title.slice(0, -old_sub.length)} (${learned_label})`;
+                                }
+                            } else if (is_google_account_domain(base_key)) {
+                                const label0 = google_account_labels["0"];
+                                const suffix0 = label0 ? ` (${label0})` : "";
+                                if (suffix0 && current_group.title && !current_group.title.endsWith(suffix0)) {
+                                    desired_title = `${current_group.title}${suffix0}`;
+                                }
+                            }
+                        }
+                        if (desired_title && current_group.title !== desired_title) {
                             entry.lastAutoTitle = desired_title;
                             auto_groups_changed = true;
                             await chrome.storage.local.set({ auto_groups });
@@ -1707,7 +2298,7 @@ async function auto_group_main_window() {
                         }
                     }
                 } else {
-                    const desired_title = custom_names[key] || infer_group_label(domain_tabs, key);
+                    const desired_title = custom_names[key] || infer_group_label(domain_tabs, key, google_account_labels);
                     const desired_color = custom_colors[key] || color_for_domain_key(key);
                     const tab_ids = domain_tabs.map(t => t.id);
                     const new_group_id = await group_tabs_programmatically({
@@ -1828,10 +2419,14 @@ async function set_group_autocollapse(group_id, enabled) {
                 break;
             }
         }
-        // Keep persistent URL task-group overrides in sync when toggling "-" on a task group
+        // Keep persistent URL and domain overrides in sync when toggling "-" on a custom group
         if (!is_auto_group && new_title) {
-            const url_overrides = await get_url_group_overrides();
-            let overrides_changed = false;
+            const [url_overrides, domain_overrides] = await Promise.all([
+                get_url_group_overrides(),
+                get_domain_group_overrides()
+            ]);
+            let url_overrides_changed = false;
+            let domain_overrides_changed = false;
             const group_tabs = await chrome.tabs.query({ windowId: group.windowId, groupId: group_id });
             const group_urls = new Set(
                 group_tabs.map(t => normalize_url_for_override(t.pendingUrl || t.url)).filter(Boolean)
@@ -1839,12 +2434,22 @@ async function set_group_autocollapse(group_id, enabled) {
             for (const [url, entry] of Object.entries(url_overrides)) {
                 if ((entry.title === old_title || group_urls.has(url)) && entry.title !== new_title) {
                     url_overrides[url] = { ...entry, title: new_title };
-                    overrides_changed = true;
+                    url_overrides_changed = true;
                 }
             }
-            if (overrides_changed) {
+            for (const [key, entry] of Object.entries(domain_overrides)) {
+                if (entry.title === old_title && entry.title !== new_title) {
+                    domain_overrides[key] = { ...entry, title: new_title };
+                    domain_overrides_changed = true;
+                }
+            }
+            if (url_overrides_changed) {
                 await chrome.storage.local.set({ url_group_overrides: url_overrides });
             }
+            if (domain_overrides_changed) {
+                await chrome.storage.local.set({ domain_group_overrides: domain_overrides });
+            }
+            custom_group_last_titles.set(group_id, new_title);
         }
         await update_tab_group_programmatically(group_id, { title: new_title });
         if (enabled) {
@@ -1897,11 +2502,14 @@ async function handle_manual_tab_group_change(tab, new_group_id) {
             return;
         }
         const none_id = chrome.tabGroups.TAB_GROUP_ID_NONE ?? -1;
-        const [auto_groups, url_overrides] = await Promise.all([
+        const [auto_groups, url_overrides, domain_overrides, tab_google_accounts, google_url_accounts] = await Promise.all([
             get_auto_groups(),
-            get_url_group_overrides()
+            get_url_group_overrides(),
+            get_domain_group_overrides(),
+            get_tab_google_accounts(),
+            get_google_url_accounts()
         ]);
-        const domain_key = get_domain_key(tab.pendingUrl || tab.url);
+        const domain_key = resolve_tab_domain_key(tab, null, tab_google_accounts, google_url_accounts);
         const default_auto_group_id = domain_key ? auto_groups[domain_key]?.groupId : undefined;
 
         if (new_group_id === none_id || new_group_id === default_auto_group_id) {
@@ -1919,6 +2527,15 @@ async function handle_manual_tab_group_change(tab, new_group_id) {
         if (!title) {
             // Brand-new group whose name hasn't been typed yet; record its tabs once named
             pending_new_task_groups.add(new_group_id);
+            return;
+        }
+        // If this tab's domain is already routed to this group, clear any redundant exact-URL override
+        const dom_override = domain_key ? domain_overrides[domain_key] : undefined;
+        if (dom_override?.title && (dom_override.title === title || base_group_title(dom_override.title) === base_group_title(title))) {
+            if (norm_url in url_overrides) {
+                delete url_overrides[norm_url];
+                await chrome.storage.local.set({ url_group_overrides: url_overrides });
+            }
             return;
         }
         url_overrides[norm_url] = { title, color: group.color };
@@ -1993,12 +2610,25 @@ if (chrome.tabGroups) {
 
             if (!is_auto_group) {
                 const title = (group.title || "").trim();
+                const prev_title = custom_group_last_titles.get(group.id);
                 if (title) {
-                    const tabs_in_group = await chrome.tabs.query({ windowId: group.windowId, groupId: group.id });
-                    const url_overrides = await get_url_group_overrides();
+                    custom_group_last_titles.set(group.id, title);
+                    const [tabs_in_group, url_overrides, domain_overrides, tab_google_accounts, google_url_accounts] = await Promise.all([
+                        chrome.tabs.query({ windowId: group.windowId, groupId: group.id }),
+                        get_url_group_overrides(),
+                        get_domain_group_overrides(),
+                        get_tab_google_accounts(),
+                        get_google_url_accounts()
+                    ]);
                     let overrides_changed = false;
+                    let domain_overrides_changed = false;
                     const is_pending_new = pending_new_task_groups.has(group.id);
+                    const tab_domain_keys = new Set();
                     for (const t of tabs_in_group) {
+                        const key = resolve_tab_domain_key(t, null, tab_google_accounts, google_url_accounts);
+                        if (key) {
+                            tab_domain_keys.add(key);
+                        }
                         const norm_url = normalize_url_for_override(t.pendingUrl || t.url);
                         if (!norm_url) {
                             continue;
@@ -2011,11 +2641,22 @@ if (chrome.tabGroups) {
                             }
                         }
                     }
+                    for (const [key, entry] of Object.entries(domain_overrides)) {
+                        const matches_prev = prev_title && entry?.title === prev_title;
+                        const matches_tab = tab_domain_keys.has(key) && (!prev_title || entry?.title === prev_title || entry?.title === title);
+                        if ((matches_prev || matches_tab) && (entry.title !== title || entry.color !== group.color)) {
+                            domain_overrides[key] = { title, color: group.color };
+                            domain_overrides_changed = true;
+                        }
+                    }
                     if (is_pending_new) {
                         pending_new_task_groups.delete(group.id);
                     }
                     if (overrides_changed) {
                         await chrome.storage.local.set({ url_group_overrides: url_overrides });
+                    }
+                    if (domain_overrides_changed) {
+                        await chrome.storage.local.set({ domain_group_overrides: domain_overrides });
                     }
                 }
             }
@@ -2051,6 +2692,9 @@ chrome.tabs.onUpdated.addListener(
             if (redirected) {
                 return;
             }
+            if (!tab.incognito) {
+                await track_google_account_for_tab(tab, changeInfo.url);
+            }
         }
         if (changeInfo.pinned === false && is_any_indicator_tab(tab)) {
             keep_indicator_tab_first(tab.windowId);
@@ -2061,6 +2705,12 @@ chrome.tabs.onUpdated.addListener(
         }
         if (changeInfo.url && is_internal_browser_url(changeInfo.url)) {
             dedupe_internal_tab(tab);
+        }
+        if ((changeInfo.url || changeInfo.title) && !tab.incognito) {
+            const learned = await learn_google_account_label_from_tab(tab);
+            if (learned) {
+                schedule_auto_group(150);
+            }
         }
         if (changeInfo.url || changeInfo.title || changeInfo.status === "complete" || changeInfo.pinned !== undefined) {
             schedule_auto_group(150);
@@ -2148,6 +2798,7 @@ chrome.tabs.onRemoved.addListener(
     async (tabId, removeInfo) => {
         log("tabs.onRemoved");
         await untrack_indicator_tab(tabId);
+        await untrack_tab_google_account(tabId);
         if (removeInfo.isWindowClosing || await is_mobile()) {
             return;
         }

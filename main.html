@@ -211,6 +211,39 @@
     font-size: 12px;
     color: var(--muted);
   }
+
+  .domain-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 0;
+  }
+
+  .domain-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .domain-select {
+    flex-shrink: 0;
+    max-width: 170px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .domain-select:hover {
+    background: var(--btn-hover);
+  }
 </style>
 </head>
 <body>
@@ -233,6 +266,14 @@
       </div>
       <div id="group-list" class="group-list"></div>
       <p class="groups-hint">Tip: You can also add or remove a trailing <code>-</code> on any group name directly.</p>
+    </section>
+    <section id="domains-section" class="groups-section" hidden>
+      <div class="groups-header">
+        <h2>Domain Rules</h2>
+        <span class="groups-col-label">Custom group</span>
+      </div>
+      <div id="domain-list" class="group-list"></div>
+      <p class="groups-hint">Assign a domain to always open in a custom group.</p>
     </section>
   </main>
 
