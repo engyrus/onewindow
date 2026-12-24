@@ -1558,6 +1558,11 @@ function get_domain_key(url, google_account = null) {
                 if (first_seg && first_seg !== "u") {
                     host = `${first_seg}.google.com`;
                 }
+            } else if (host === "google.com") {
+                const first_seg = parsed.pathname.split("/").filter(Boolean)[0]?.toLowerCase();
+                if (first_seg === "maps") {
+                    host = "maps.google.com";
+                }
             }
             if (!host) {
                 return null;
@@ -1645,7 +1650,7 @@ async function learn_google_account_label_from_tab(tab) {
 const GOOGLE_ACCOUNT_SUBDOMAINS = new Set([
     "docs", "document", "spreadsheets", "presentation", "forms", "drawings",
     "mail", "drive", "calendar", "keep", "photos", "chat", "meet",
-    "contacts", "voice", "classroom", "sites", "script", "admin"
+    "contacts", "voice", "classroom", "sites", "script", "admin", "maps"
 ]);
 
 function is_google_account_domain(base_key) {
