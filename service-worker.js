@@ -1306,10 +1306,11 @@ async function dedupe_internal_tab(tab) {
     }
 }
 
-const SUBSCRIPT_DIGITS = "₀₁₂₃₄₅₆₇₈₉";
-
-function to_subscript(n) {
-    return String(n).replace(/\d/g, d => SUBSCRIPT_DIGITS[Number(d)]);
+function to_circled_number(n) {
+    if (n >= 1 && n <= 20) {
+        return String.fromCharCode(0x245f + n);
+    }
+    return `(${n})`;
 }
 
 function is_google_url(url) {
@@ -1658,7 +1659,7 @@ function is_google_account_domain(base_key) {
 function format_google_account_suffix(base_key, account, google_account_labels = {}) {
     if (account !== null && account !== undefined && account > 0) {
         const label = google_account_labels?.[String(account)];
-        return label ? ` (${label})` : to_subscript(account);
+        return label ? ` (${label})` : ` ${to_circled_number(account)}`;
     }
     if (is_google_account_domain(base_key)) {
         const label0 = google_account_labels?.["0"];
@@ -2269,7 +2270,7 @@ async function auto_group_main_window() {
                     const current_group = existing_group_by_id.get(entry.groupId);
                     // Recompute label when 2+ tabs exist, a custom name is set, or the title is blank
                     // (preserves an already-inferred label like "Google Sheets" if the group drops to 1 tab,
-                    // while still upgrading a subscript fallback like "Google Docs₃" once Gmail reveals the username)
+                    // while still upgrading a circled-number fallback like "Google Docs ③" once Gmail reveals the username)
                     if (current_group) {
                         let desired_title = null;
                         if (domain_tabs.length >= 2 || custom_names[key] || !current_group.title?.trim()) {
@@ -2278,9 +2279,9 @@ async function auto_group_main_window() {
                             const { base_key, account } = split_domain_key_account(key);
                             if (account !== null && account > 0) {
                                 const learned_label = google_account_labels[String(account)];
-                                const old_sub = to_subscript(account);
-                                if (learned_label && old_sub && current_group.title?.endsWith(old_sub)) {
-                                    desired_title = `${current_group.title.slice(0, -old_sub.length)} (${learned_label})`;
+                                const old_fallback = ` ${to_circled_number(account)}`;
+                                if (learned_label && current_group.title?.endsWith(old_fallback)) {
+                                    desired_title = `${current_group.title.slice(0, -old_fallback.length)} (${learned_label})`;
                                 }
                             } else if (is_google_account_domain(base_key)) {
                                 const label0 = google_account_labels["0"];
